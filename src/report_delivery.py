@@ -15,6 +15,7 @@ from aiogram import Bot
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramNotFound
 from aiogram.methods import SendRichMessage
+from aiogram.types import BufferedInputFile
 
 from config import log
 from report_assets import (
@@ -27,7 +28,9 @@ from report_model import (
     render_report,
 )
 from report_plan import (
+    QUARTER_PHOTO_FILENAME,
     downgrade_rich_units,
+    frozen_photo_bytes,
     html_transport_unit,
     rich_transport_unit,
     validate_frozen_report_units,
@@ -251,7 +254,7 @@ async def deliver_frozen_report(
     """Доставить exact frozen transport units до первой ошибки."""
     try:
         frozen = list(units)
-        validate_frozen_report_units(frozen)
+        validate_frozen_report_units(frozen, allow_photos=True)
         if type(start_unit) is not int or not 0 <= start_unit <= len(frozen):
             raise ValueError("invalid_rendered_plan")
     except Exception as exc:
@@ -301,6 +304,13 @@ async def deliver_frozen_report(
                 return await bot.send_rich_message(
                     chat_id=chat_id,
                     rich_message=rich_message,
+                )
+            if transport_unit["transport"] == "photo":
+                return await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=BufferedInputFile(frozen_photo_bytes(transport_unit), filename=QUARTER_PHOTO_FILENAME),
+                    caption=transport_unit["caption"],
+                    parse_mode=None,
                 )
             return await bot.send_message(
                 chat_id=chat_id,

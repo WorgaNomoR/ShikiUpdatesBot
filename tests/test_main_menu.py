@@ -45,7 +45,7 @@ def _texts(view):
 
 
 def test_close_is_offered_only_on_home_not_unified_submenus():
-    views = [main_menu.stats_view(), main_menu.taste_view(),
+    views = [main_menu.stats_view(), main_menu.stats_format_view("anime"),
              main_menu.lists_view(), main_menu.owner_view(),
              main_menu.owner_backup_view(), main_menu.owner_broadcast_view(),
              main_menu.subscription_view(subscribed=False, target=True)]
@@ -168,6 +168,10 @@ def test_every_logical_child_has_back_to_immediate_parent():
         target=True,
     ))[-1] == "menu:home"
     assert _callbacks(main_menu.stats_view())[-1] == "menu:home"
+    for category in (*main_menu.LIST_MEDIA, "combined"):
+        assert _callbacks(main_menu.stats_period_view(category))[-1] == "menu:stats"
+        for period in ("current", "all"):
+            assert _callbacks(main_menu.stats_format_view(category, period))[-1] == f"menu:stats:{category}"
     assert _callbacks(main_menu.lists_view())[-1] == "menu:home"
     assert _callbacks(main_menu.list_media_view("anime"))[-1] == "menu:lists"
     assert _callbacks(main_menu.owner_view())[-1] == "menu:home"
@@ -203,7 +207,12 @@ def test_every_screen_uses_one_versioned_artwork_from_central_registry():
     for key, view in views.items():
         assert view.artwork == key
         assert main_menu.MAIN_MENU_ASSETS[key].endswith("-v1.jpg")
-    assert main_menu.stats_all_view().artwork == main_menu.taste_view().artwork == views["stats"].artwork
+    for category in main_menu.LIST_MEDIA:
+        assert main_menu.stats_period_view(category).artwork == f"lists:{category}"
+        for period in ("current", "all"):
+            assert main_menu.stats_format_view(category, period).artwork == f"lists:{category}"
+    assert main_menu.stats_period_view("combined").artwork == "stats"
+    assert main_menu.stats_format_view("combined").artwork == "stats"
 
 
 @pytest.mark.parametrize("registry", [
@@ -225,8 +234,10 @@ def test_captions_keep_dynamic_or_instructional_text_only():
     assert home.caption == home.text
     assert subscription.caption == subscription.text
     assert main_menu.stats_view().caption is None
-    assert main_menu.stats_all_view().caption is None
-    assert main_menu.taste_view().caption is None
+    for category in (*main_menu.LIST_MEDIA, "combined"):
+        assert main_menu.stats_period_view(category).caption is None
+        for period in ("current", "all"):
+            assert main_menu.stats_format_view(category, period).caption is None
     assert main_menu.list_media_view("anime").caption is None
     assert main_menu.owner_view().caption is None
     for view in (

@@ -25,11 +25,16 @@ from uuid import uuid4
 
 import aiohttp
 import pytest
+from PIL import Image
 
 import backup
 import fact_bank
 import handlers
 import storage
+from report_plan import (
+    html_transport_unit,
+    photo_transport_unit,
+)
 
 
 @pytest.mark.asyncio
@@ -232,6 +237,34 @@ async def test_malformed_quarter_import_rejects_entire_candidate(backup_env, dam
     assert "private report" not in str(excinfo.value)
     assert "private report" not in caplog.text
     assert storage.load_stats_current() == current
+    assert not (backup_env / "quarters" / "2026-Q1.json").exists()
+    assert storage.restorable_restore_generation() == generation
+
+
+@pytest.mark.asyncio
+async def test_quarter_import_rejects_jpeg_if_pixel_decode_fails(backup_env, monkeypatch):
+    current = storage._empty_stats_current("2026-Q2")
+    storage.save_stats_current(current, strict=True)
+    original = storage.STATS_CURRENT_FILE.read_bytes()
+    generation = storage.restorable_restore_generation()
+    with io.BytesIO() as output:
+        Image.new("RGB", (64, 64), "white").save(output, format="JPEG")
+        photo = photo_transport_unit(output.getvalue(), "Манга · апрель — июнь 2026")
+    cur = storage._empty_stats_current("2026-Q3")
+    cur["pending_quarter_delivery"] = storage.new_quarter_delivery_plan(
+        "2026-Q2", "2026-Q3", [html_transport_unit("Отчёт", disable_preview=False)], photos=(photo,),
+    )
+
+    def unreadable_pixels(_image):
+        raise OSError("image file is truncated")
+
+    monkeypatch.setattr("PIL.JpegImagePlugin.JpegImageFile.load", unreadable_pixels)
+    with pytest.raises(storage.QuarterDeliveryStateError, match="report_units"):
+        await backup.restore_backup_zip(_zip_bytes({
+            "quarters/2026-Q1.json": '{"period": "2026-Q1"}',
+            "stats_current.json": json.dumps(cur),
+        }))
+    assert storage.STATS_CURRENT_FILE.read_bytes() == original
     assert not (backup_env / "quarters" / "2026-Q1.json").exists()
     assert storage.restorable_restore_generation() == generation
 

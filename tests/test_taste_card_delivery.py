@@ -112,7 +112,8 @@ async def test_missing_source_is_an_explanation_without_rendering(request_env, m
     assert result.state == "unavailable"
     font_reader.assert_not_called()
     bot.send_photo.assert_not_awaited()
-    assert "ещё не готов" in bot.send_message.await_args.kwargs["text"]
+    notice = bot.send_message.await_args.kwargs["text"]
+    assert notice.startswith("Аниме\n") and "ещё не готов" in notice
 
 
 @pytest.mark.asyncio
@@ -376,3 +377,91 @@ async def test_cache_does_not_store_errors_and_warm_category_bypasses_busy_worke
     finally:
         release.set()
     assert (await worker).state == "sent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [
+    ("anime", "manga", "ranobe"), ("anime", "ranobe"), (),
+], ids=["all", "middle-unavailable", "none"])
+async def test_combined_cards_use_one_snapshot_and_explain_unavailable_categories(request_env, available):
+    bot, loader = request_env
+    record = {"status": "completed", "score": 9, "shiki_score": 5}
+    anime = {"1": {**record, "kind": "tv"}} if "anime" in available else {}
+    reading = {}
+    if "manga" in available:
+        reading["2"] = {**record, "kind": "manga"}
+    if "ranobe" in available:
+        reading["3"] = {**record, "kind": "novel"}
+    loader.return_value = StatsAllSnapshot(
+        {"anime": {"titles": anime}, "manga": {"titles": reading}}, STATS_ALL_VALID,
+    )
+    expected = [
+        ("anime", "Аниме", "/animes/1"), ("manga", "Манга", "/mangas/2"),
+        ("ranobe", "Ранобэ", "/mangas/3"),
+    ]
+
+    results = await delivery.deliver_taste_cards(bot, 42, ("anime", "manga", "ranobe"))
+
+    loader.assert_called_once_with()
+    assert [result.state for result in results] == [
+        "sent" if category in available else "unavailable" for category, _, _ in expected
+    ]
+    calls = bot.mock_calls
+    assert len(calls) == 3
+    for (category, label, target), (method, _, kwargs) in zip(expected, calls, strict=True):
+        assert kwargs["chat_id"] == 42
+        if category in available:
+            assert method == "send_photo" and target + '"' in kwargs["caption"]
+            assert kwargs["photo"].data.startswith(b"\xff\xd8")
+        else:
+            assert method == "send_message"
+            assert kwargs["text"].splitlines()[0] == label
+
+
+@pytest.mark.asyncio
+async def test_combined_cards_refresh_a_warm_category_when_worker_reads_a_new_snapshot(published):
+    bot, _, reader, replace_file = published
+    assert (await delivery.deliver_taste_card(bot, 42, "anime")).state == "sent"
+    old_photo = bot.send_photo.await_args.kwargs["photo"].data
+    bot.reset_mock()
+
+    def read_new_snapshot():
+        replace_file(8)
+        return read_stats_all_snapshot()
+
+    reader.side_effect = read_new_snapshot
+    results = await delivery.deliver_taste_cards(bot, 42, ("anime", "manga", "ranobe"))
+    assert [result.state for result in results] == ["sent", "sent", "unavailable"]
+    assert reader.call_count == 2
+    new_photo = bot.send_photo.await_args_list[0].kwargs["photo"].data
+    assert new_photo != old_photo
+
+    reader.side_effect = None
+    assert (await delivery.deliver_taste_card(bot, 42, "anime")).state == "sent"
+    assert reader.call_count == 2
+    assert bot.send_photo.await_args.kwargs["photo"].data == new_photo
+
+
+@pytest.mark.asyncio
+async def test_quarter_delivers_available_categories_and_names_the_missing_one(request_env, monkeypatch):
+    bot, loader = request_env
+    monkeypatch.setattr("stats.current_quarter", lambda: "2026-Q4")
+    cur = {
+        "period": "2026-Q4",
+        "events": [
+            {"id": "1", "media": "anime", "kind": "tv", "event": "completed", "score": 8},
+            {"id": "2", "media": "manga", "kind": "novel", "event": "planned"},
+        ],
+    }
+    await delivery.deliver_current_quarter_cards(bot, 42, cur, ("anime", "manga", "ranobe"))
+
+    loader.assert_called_once_with()
+    assert [call[0] for call in bot.mock_calls if call[0] in {"send_photo", "send_message"}] == [
+        "send_photo", "send_message", "send_photo",
+    ]
+    assert [call.kwargs["caption"].splitlines()[0] for call in bot.send_photo.await_args_list] == [
+        "Аниме · октябрь — декабрь 2026", "Ранобэ · октябрь — декабрь 2026",
+    ]
+    assert bot.send_message.await_args.kwargs["text"] == (
+        "Манга\nЗа этот квартал пока нет данных для карточки."
+    )

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026  WorgaNomoR
-"""Локальное формирование и доставка одной карточки без изменения списков."""
+"""Локальное формирование и доставка карточек без изменения списков."""
 
 import asyncio
 from dataclasses import (
@@ -26,17 +26,21 @@ from profile_avatar import (
     ProfileAvatar,
     current_profile_avatar,
 )
+from report_plan import photo_transport_unit
+from stats import build_quarter_cards
 from storage import (
     published_stats_all_revision,
     read_stats_all_snapshot,
 )
 from taste_card import (
+    CATEGORY_LABELS,
     build_taste_card,
     unavailable_text,
 )
 from taste_card_data import build_taste_input
 from taste_card_render import (
     RenderedTasteCard,
+    render_quarter_card,
     render_taste_card,
 )
 from telegram_delivery import (
@@ -88,22 +92,36 @@ async def _notice(bot: Bot, chat_id: int, text: str) -> None:
         log.warning("Карточка статистики: пояснение не доставлено (%s).", type(error).__name__)
 
 
-def _prepare(category: str, avatar: ProfileAvatar) -> tuple[RenderedTasteCard | str, tuple | None]:
-    """Чтение, независимые поля, расчёт и Pillow не блокируют event loop или общий кеш."""
+def _prepare(
+    categories: tuple[str, ...], cached: dict[str, _CachedCard], avatar: ProfileAvatar,
+) -> tuple[dict[str, RenderedTasteCard | str | None], tuple | None]:
+    """Подготовить карточки из одного опубликованного среза вне event loop."""
     snapshot = read_stats_all_snapshot()
-    source = build_taste_input(
-        snapshot, category, profile=SHIKI_USER, base_url=SHIKI_BASE_URL,
-        now=datetime.now(timezone.utc),
-    )
-    card = build_taste_card(source)
-    if not card.available:
-        return unavailable_text(card), None
-    return render_taste_card(card, avatar=avatar.image), snapshot.revision
+    now = datetime.now(timezone.utc)
+    prepared = {}
+    for category in categories:
+        ready = cached.get(category)
+        if ready is not None and ready.revision == snapshot.revision:
+            prepared[category] = ready.payload
+            continue
+        try:
+            source = build_taste_input(
+                snapshot, category, profile=SHIKI_USER, base_url=SHIKI_BASE_URL, now=now,
+            )
+            card = build_taste_card(source)
+            prepared[category] = (
+                render_taste_card(card, avatar=avatar.image) if card.available else unavailable_text(card)
+            )
+        except Exception as error:
+            log.warning("Карточка статистики (%s): формирование не выполнено (%s).",
+                        category, type(error).__name__)
+            prepared[category] = None
+    return prepared, snapshot.revision
 
 
-async def _generate(category: str, avatar: ProfileAvatar) -> tuple[RenderedTasteCard | str, tuple | None]:
+async def _run_card_worker(prepare, *args):
     """Дождаться ограниченного worker даже при отмене, не отправляя его результат."""
-    worker = asyncio.create_task(asyncio.to_thread(_prepare, category, avatar))
+    worker = asyncio.create_task(asyncio.to_thread(prepare, *args))
     cancelled = False
     while True:
         try:
@@ -123,37 +141,122 @@ async def _generate(category: str, avatar: ProfileAvatar) -> tuple[RenderedTaste
 
 
 async def deliver_taste_card(bot: Bot, chat_id: int, category: str) -> TasteDeliveryResult:
-    """Снять один snapshot, сгенерировать одно фото и сохранить свидетельства отправки."""
+    """Доставить одну карточку по тем же правилам, что и набор карточек."""
+    (result,) = await deliver_taste_cards(bot, chat_id, (category,))
+    return result
+
+
+async def deliver_taste_cards(
+    bot: Bot, chat_id: int, categories: tuple[str, ...],
+) -> tuple[TasteDeliveryResult, ...]:
+    """Подготовить совместимый по свежести набор и доставить его в порядке категорий."""
     loop = asyncio.get_running_loop()
     generation = _generations.setdefault(loop, _Generation())
     avatar = current_profile_avatar()
     revision = published_stats_all_revision()
-    cached = generation.cards.get(category)
-    if cached and cached.revision == revision and cached.avatar_version == avatar.version:
-        prepared = cached.payload
+    cached = {}
+    for category in categories:
+        ready = generation.cards.get(category)
+        if ready and ready.revision == revision and ready.avatar_version == avatar.version:
+            cached[category] = ready
+        else:
+            generation.cards.pop(category, None)
+
+    if len(cached) == len(categories):
+        prepared = {category: ready.payload for category, ready in cached.items()}
     else:
-        generation.cards.pop(category, None)
         if generation.worker.locked():
-            await _notice(bot, chat_id, "Карточка уже формируется. Попробуй через несколько секунд.")
-            return TasteDeliveryResult("busy")
+            await _notice(bot, chat_id, "Карточки статистики уже формируются. Попробуй через несколько секунд.")
+            return tuple(TasteDeliveryResult("busy") for _ in categories)
         try:
             async with generation.worker:
-                prepared, source_revision = await _generate(category, avatar)
+                prepared, source_revision = await _run_card_worker(_prepare, categories, cached, avatar)
         except Exception as error:
-            log.warning("Карточка статистики: формирование не выполнено (%s).", type(error).__name__)
-            await _notice(bot, chat_id, _RENDER_FAILURE)
-            return TasteDeliveryResult("render_error")
-        current_avatar = current_profile_avatar()
-        if avatar.image and avatar.user_id != current_avatar.user_id:
-            await _notice(bot, chat_id, _RENDER_FAILURE)
-            return TasteDeliveryResult("render_error")
-        if (
-            isinstance(prepared, RenderedTasteCard) and source_revision is not None
-            and source_revision == published_stats_all_revision() and avatar.version == current_avatar.version
-        ):
-            generation.cards[category] = _CachedCard(source_revision, avatar.version, prepared)
+            log.warning("Карточки статистики: чтение данных не выполнено (%s).", type(error).__name__)
+            prepared = dict.fromkeys(categories)
+        else:
+            current_avatar = current_profile_avatar()
+            if avatar.image and avatar.user_id != current_avatar.user_id:
+                prepared = {
+                    category: None if isinstance(payload, RenderedTasteCard) else payload
+                    for category, payload in prepared.items()
+                }
+            elif (
+                source_revision is not None and source_revision == published_stats_all_revision()
+                and avatar.version == current_avatar.version
+            ):
+                for category, payload in prepared.items():
+                    if isinstance(payload, RenderedTasteCard):
+                        generation.cards[category] = _CachedCard(source_revision, avatar.version, payload)
+
+    results = []
+    for category in categories:
+        results.append(await _deliver_prepared(bot, chat_id, category, prepared[category], avatar))
+    return tuple(results)
+
+
+def _render_quarter_set(cards):
+    """Подготовить независимые карточки из уже рассчитанных выборок."""
+    prepared = {}
+    for card in cards:
+        if not card.available:
+            prepared[card.category] = "За этот квартал пока нет данных для карточки."
+            continue
+        try:
+            prepared[card.category] = render_quarter_card(card)
+        except Exception as error:
+            log.warning("Карточка квартала (%s): формирование не выполнено (%s).",
+                        card.category, type(error).__name__)
+            prepared[card.category] = None
+    return prepared
+
+
+def _prepare_current_quarter(cur, categories):
+    snapshot = read_stats_all_snapshot()
+    return _render_quarter_set(build_quarter_cards(cur, snapshot.data, categories, current=True))
+
+
+async def deliver_current_quarter_cards(bot: Bot, chat_id: int, cur: dict, categories: tuple[str, ...]) -> None:
+    """Прочитать свежие метаданные и отправить карточки текущего квартала по очереди."""
+    generation = _generations.setdefault(asyncio.get_running_loop(), _Generation())
+    if generation.worker.locked():
+        await _notice(bot, chat_id, "Карточки статистики уже формируются. Попробуй через несколько секунд.")
+        return
+    try:
+        async with generation.worker:
+            prepared = await _run_card_worker(_prepare_current_quarter, cur, categories)
+    except Exception as error:
+        log.warning("Карточки квартала: не удалось подготовить данные (%s).", type(error).__name__)
+        prepared = dict.fromkeys(categories)
+    for category in categories:
+        await _deliver_prepared(bot, chat_id, category, prepared[category], ProfileAvatar(), parse_mode=None)
+
+
+async def freeze_quarter_card_units(cur: dict, stats_all: dict) -> tuple[dict, ...]:
+    """Зафиксировать JPEG и подписи закрытого квартала до передачи плана в хранилище."""
+    cards = build_quarter_cards(cur, stats_all, tuple(CATEGORY_LABELS))
+    if not any(card.available for card in cards):
+        return ()
+    generation = _generations.setdefault(asyncio.get_running_loop(), _Generation())
+    async with generation.worker:
+        prepared = await _run_card_worker(_render_quarter_set, cards)
+    return tuple(
+        photo_transport_unit(payload.image, payload.caption)
+        for payload in prepared.values() if isinstance(payload, RenderedTasteCard)
+    )
+
+
+async def _deliver_prepared(
+    bot: Bot, chat_id: int, category: str, prepared: RenderedTasteCard | str | None,
+    avatar: ProfileAvatar, *, parse_mode: str | None = ParseMode.HTML,
+) -> TasteDeliveryResult:
+    """Отправить подготовленное фото или пояснение для одной категории."""
+    heading = CATEGORY_LABELS[category]
+    if prepared is None:
+        await _notice(bot, chat_id, f"{heading}\n{_RENDER_FAILURE}")
+        return TasteDeliveryResult("render_error")
     if isinstance(prepared, str):
-        await _notice(bot, chat_id, prepared)
+        await _notice(bot, chat_id, f"{heading}\n{prepared}")
         return TasteDeliveryResult("unavailable")
 
     async def check_avatar_identity() -> None:
@@ -165,12 +268,13 @@ async def deliver_taste_card(bot: Bot, chat_id: int, category: str) -> TasteDeli
             chat_id=chat_id,
             photo=BufferedInputFile(prepared.image, filename=prepared.filename),
             caption=prepared.caption,
-            parse_mode=ParseMode.HTML,
+            parse_mode=parse_mode,
         ),
         policy=RetryPolicy.AT_LEAST_ONCE,
         before_attempt=check_avatar_identity,
     )
     if result.delivered:
         return TasteDeliveryResult("sent", result)
-    await _notice(bot, chat_id, _SEND_UNCERTAIN if result.uncertain else _SEND_FAILURE)
+    notice = _SEND_UNCERTAIN if result.uncertain else _SEND_FAILURE
+    await _notice(bot, chat_id, f"{heading}\n{notice}")
     return TasteDeliveryResult("uncertain" if result.uncertain else "failed", result)

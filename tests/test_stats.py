@@ -2987,6 +2987,49 @@ def test_all_time_reading_progress_uses_russian_count_forms():
     assert "📖 <b>11</b> глав  ·  <b>4</b> тома" in ranobe
 
 
+@pytest.mark.parametrize(("category", "index", "label"), [
+    ("anime", 0, "Аниме"),
+    ("manga", 1, "Манга"),
+    ("ranobe", 2, "Ранобэ"),
+])
+def test_category_reports_reuse_selected_combined_sections(category, index, label):
+    stats = _split_stats_fixture()
+    stats["anime"]["titles"]["1"] = _anime_rec(year=2010)
+    cur = {"period": "2026-Q2", "events": [
+        {"id": "1", "media": "anime", "event": "completed"},
+        *({"id": tid, "media": "manga", "event": event_type, "score": 8}
+          for tid, event_type in (("10", "completed"), ("20", "completed"),
+                                  ("22", "planned"), ("30", "completed"))),
+    ]}
+    before = copy.deepcopy((cur, stats))
+    for build, args in (
+        (smod.build_stats_all_messages, (stats,)),
+        (smod.build_current_stats_messages, (cur, stats)),
+    ):
+        combined = build(*args)
+        selected = build(*args, category=category)
+        assert len(combined.units) == 4
+        assert len(selected.units) == 1
+        sections = combined.units[index].sections
+        selected_sections = selected.units[0].sections
+        if category == "anime":
+            assert selected_sections == sections
+        else:
+            assert selected_sections[1:] == sections
+        text = " ".join(rendered_html(selected))
+        assert label in text and "Не определено" not in text
+        assert ("Добавлено в планы" in text) == (build is smod.build_current_stats_messages and category == "ranobe")
+    assert (cur, stats) == before
+
+
+def test_empty_selected_quarter_category_is_visible():
+    cur = {"period": "2026-Q2", "events": []}
+    report = smod.build_current_stats_messages(cur, storage._empty_stats_all(), category="ranobe")
+    text = " ".join(rendered_html(report))
+    assert len(report.units) == 1
+    assert "Ранобэ" in text and "Пока ничего не завершено." in text
+
+
 def test_all_time_headlines_keep_only_cumulative_completion_metrics():
     report = smod.build_stats_all_messages(_split_stats_fixture())
 
@@ -4145,3 +4188,46 @@ async def test_sync_preserves_aliased_metadata_when_fetch_fails(monkeypatch, can
     assert record["score"] == 9
     meta.assert_awaited_once()
     assert state == before
+
+
+def test_quarter_cards_use_existing_event_counts_and_quarter_scores(monkeypatch):
+    stats = _split_stats_fixture()
+    stats["anime"]["titles"] = {
+        "1": {"genres": ["Драма", "драма", "Комедия"], "score": 10},
+        "2": {"score": 9}, "3": {"genres": ["Жанр брошенного"], "score": 2},
+        "4": {"genres": ["Жанр из всего списка"], "score": 10},
+    }
+    events = [
+        {"id": "1", "media": "anime", "event": "completed", "score": 7},
+        {"id": "2", "media": "anime", "event": "completed", "score": 0},
+        {"id": "1", "media": "anime", "event": "completed", "score": 7},
+        {"id": "3", "media": "anime", "event": "dropped", "score": 2},
+        {"id": "4", "media": "anime", "event": "planned"},
+        {"id": "4", "media": "anime", "event": "planned"},
+        {"id": "20", "media": "manga", "event": "completed", "score": 8},
+    ]
+    closed = {
+        "period": "2026-Q1", "events": events,
+        "event_time": {"periods": {
+            "2026-Q2": {"events": [{"id": "10", "media": "manga", "event": "planned"}]},
+        }},
+    }
+    monkeypatch.setattr("stats.current_quarter", lambda: "2026-Q2")
+    categories = ("anime", "manga", "ranobe")
+    anime, manga, ranobe = smod.build_quarter_cards(closed, stats, categories)
+    assert (anime.period, anime.completed, anime.dropped, anime.planned) == ("2026-Q1", 2, 1, 2)
+    assert (anime.mean, anime.rated, anime.known_genres, anime.partial_history) == (7, 1, 1, True)
+    assert anime.genres == (("Драма", 1), ("Комедия", 1))
+    assert not manga.available and ranobe.available and ranobe.mean == 8
+
+    anime, manga, ranobe = smod.build_quarter_cards(closed, stats, categories, current=True)
+    assert {card.period for card in (anime, manga, ranobe)} == {"2026-Q2"}
+    assert not anime.available and not ranobe.available
+    assert (manga.completed, manga.planned, manga.mean) == (0, 1, None)
+
+
+def test_quarter_card_does_not_treat_unrotated_legacy_events_as_current(monkeypatch):
+    monkeypatch.setattr("stats.current_quarter", lambda: "2026-Q2")
+    cur = {"period": "2026-Q1", "events": [{"id": "1", "media": "anime", "event": "planned"}]}
+    (card,) = smod.build_quarter_cards(cur, {}, ("anime",), current=True)
+    assert card.period == "2026-Q2" and not card.available

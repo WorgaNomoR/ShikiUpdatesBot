@@ -3,6 +3,7 @@
 """Неизменяемый портрет сохранённого списка и объяснимые расчёты без I/O."""
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
@@ -48,8 +49,50 @@ class TasteInput:
 
 
 @dataclass(frozen=True)
+class QuarterCard:
+    """Результаты одной категории по событиям одного календарного квартала."""
+
+    category: str
+    period: str
+    completed: int
+    dropped: int
+    planned: int
+    mean: Fraction | None
+    rated: int
+    genres: tuple[tuple[str, int], ...]
+    known_genres: int
+    partial_history: bool
+
+    @property
+    def available(self) -> bool:
+        """Карточка нужна при наличии хотя бы одного учитываемого события."""
+        return bool(self.completed or self.dropped or self.planned)
+
+
+def rank_completed_genres(
+    titles: Iterable[Iterable[str]],
+) -> tuple[tuple[tuple[str, int], ...], int]:
+    """Пять частых жанров и число завершённых тайтлов с известными жанрами."""
+    labels: dict[str, str] = {}
+    counts: Counter[str] = Counter()
+    known = 0
+    for genres in titles:
+        keys = set()
+        for value in genres:
+            label = value.strip()
+            if label:
+                key = label.casefold()
+                keys.add(key)
+                labels.setdefault(key, label)
+        counts.update(keys)
+        known += bool(keys)
+    ranked = sorted(counts, key=lambda key: (-counts[key], key))
+    return tuple((labels[key], counts[key]) for key in ranked[:5]), known
+
+
+@dataclass(frozen=True)
 class Overview:
-    """Состав всех пригодных записей и частые жанры среди известных."""
+    """Состав списка и частые жанры завершённых тайтлов."""
 
     statuses: tuple[int, ...]
     formats: tuple[tuple[str, int], ...]
@@ -101,6 +144,17 @@ class Preferences:
 
 
 @dataclass(frozen=True)
+class RareGroup:
+    """Редкий формат или десятилетие и размер его выборки."""
+
+    label: str
+    count: int
+    total: int
+    example: TasteTitle
+    decade: int | None = None
+
+
+@dataclass(frozen=True)
 class Diversity:
     """Описательные факты об оценённой части, без единого балла разнообразия."""
 
@@ -109,8 +163,7 @@ class Diversity:
     formats: tuple[tuple[str, int], ...]
     genre: tuple[str, int] | None
     theme: tuple[str, int] | None
-    rare: TasteTitle | None
-    rare_label: str = ""
+    rare: RareGroup | None
 
 
 @dataclass(frozen=True)
@@ -163,7 +216,7 @@ class TasteCard:
             self.below.title if self.below else None,
             self.preferences.higher.example if self.preferences.higher else None,
             self.preferences.lower.example if self.preferences.lower else None,
-            self.diversity.rare,
+            self.diversity.rare.example if self.diversity.rare else None,
             self.dropping.pattern.example if self.dropping.pattern else None,
         )
         found = {}
@@ -279,7 +332,7 @@ def _diversity(titles: tuple[TasteTitle, ...]) -> Diversity:
             dominant = min(format_groups, key=lambda group: (-len(group.titles), group.key))
             for group in format_groups:
                 if group != dominant and len(group.titles) * 10 <= count:
-                    rare_candidates.append((len(group.titles), 0, group.label, group.titles[0]))
+                    rare_candidates.append(RareGroup(group.label, len(group.titles), count, group.titles[0]))
         if len(years) * 5 >= count * 4:
             decades = {}
             for title in titles:
@@ -288,11 +341,15 @@ def _diversity(titles: tuple[TasteTitle, ...]) -> Diversity:
             dominant = min(decades, key=lambda decade: (-len(decades[decade]), decade))
             for decade, members in decades.items():
                 if decade != dominant and len(members) * 10 <= len(years):
-                    rare_candidates.append((len(members), 1, f"{decade}-е", members[0]))
-    rare = min(rare_candidates, key=lambda row: (row[:3], row[3].id)) if rare_candidates else None
+                    rare_candidates.append(RareGroup(
+                        f"{decade}-е", len(members), len(years), members[0], decade,
+                    ))
+    rare = min(rare_candidates, key=lambda group: (
+        group.count, group.decade is not None, group.label, group.example.id,
+    ), default=None)
     return Diversity(
         years, tuple(sorted({year // 10 * 10 for year in years})), formats,
-        frequent[0], frequent[1], rare[3] if rare else None, rare[2] if rare else "",
+        frequent[0], frequent[1], rare,
     )
 
 
@@ -329,13 +386,16 @@ def _dropping(titles: tuple[TasteTitle, ...]) -> Dropping:
 def build_taste_card(source: TasteInput) -> TasteCard:
     """Рассчитать независимые блоки по одному неизменяемому срезу."""
     statuses = Counter(title.status for title in source.titles)
-    groups, coverage = _groups(source.titles)
-    by_frequency = sorted(groups, key=lambda group: (-len(group.titles), group.key))
+    format_counts = Counter(FORMAT_LABELS.get(title.kind, title.kind) for title in source.titles)
+    formats = tuple(sorted(format_counts.items(), key=lambda row: (-row[1], row[0].casefold())))
+    genres, known_genres = rank_completed_genres(
+        title.genres for title in source.titles if title.status == "completed"
+    )
     overview = Overview(
         tuple(statuses[status] for status in STATUSES),
-        tuple((group.label, len(group.titles)) for group in by_frequency if group.axis == "format"),
-        tuple((group.label, len(group.titles)) for group in by_frequency if group.axis == "genre")[:5],
-        coverage[0],
+        formats,
+        genres,
+        known_genres,
     )
     rated = tuple(sorted(
         (title for title in source.titles if title.status != "planned" and title.score is not None),
@@ -371,11 +431,11 @@ def unavailable_text(card: TasteCard) -> str:
     """Короткое объяснение вместо изображения из придуманных нулей."""
     state = card.source.state
     if state == "invalid":
-        return "Не получилось прочитать сохранённые данные этой категории. Попробуй после обновления данных."
+        return "Не получилось прочитать сохранённый список. Попробуй после обновления данных."
     if state == "missing":
-        return "Список этой категории ещё не готов. Попробуй после следующего обновления данных."
+        return "Список ещё не готов. Попробуй после следующего обновления данных."
     if state == "unresolved":
-        return "В сохранённом списке есть записи, тип которых пока не определён. Карточка этой категории пока недоступна."
+        return "В сохранённом списке есть записи, тип которых пока не определён. Карточка пока недоступна."
     if state == "empty":
-        return "В этой категории пока нет тайтлов."
+        return "В списке пока нет тайтлов."
     return "Для карточки пока нет пригодных записей."

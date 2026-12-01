@@ -196,10 +196,12 @@ def subscription_view(*, subscribed: bool, target: bool) -> MenuView:
 
 
 def stats_view() -> MenuView:
-    """Собрать выбор периода статистики."""
-    rows = (
-        (MenuEntry("📆 За текущий квартал", "menu:stats:current"),),
-        (MenuEntry("📚 За всё время", "menu:stats:all"),),
+    """Собрать выбор категории статистики."""
+    rows = tuple(
+        (MenuEntry(f"{emoji} {label}", f"menu:stats:{key}"),)
+        for key, (emoji, label) in LIST_MEDIA.items()
+    ) + (
+        (MenuEntry("🗂 Всё вместе", "menu:stats:combined"),),
         (MenuEntry("⬅️ Назад", "menu:home"),),
     )
     return MenuView(
@@ -209,27 +211,41 @@ def stats_view() -> MenuView:
     )
 
 
-def stats_all_view() -> MenuView:
-    """Выбрать краткую карточку или полный отчёт за всё время."""
+def stats_period_view(category: str) -> MenuView:
+    """Выбрать период для одной категории или общего отчёта."""
+    if category == "combined":
+        emoji, label, artwork = "📊", "Всё вместе", "stats"
+    else:
+        emoji, label = LIST_MEDIA[category]
+        artwork = f"lists:{category}"
+    route = f"menu:stats:{category}"
     return MenuView(
-        text="📊 <b>Статистика за всё время</b>", artwork="stats",
+        text=f"{emoji} <b>{label}</b>\nЗа какой период показать статистику?",
+        artwork=artwork,
         keyboard=_keyboard((
-            (MenuEntry("🖼 Краткая карточка", "menu:stats:short"),),
-            (MenuEntry("📄 Подробный отчёт", "menu:stats:detail"),),
+            (MenuEntry("📆 За текущий квартал", f"{route}:current"),),
+            (MenuEntry("📚 За всё время", f"{route}:all"),),
             (MenuEntry("⬅️ Назад", "menu:stats"),),
         )),
     )
 
 
-def taste_view() -> MenuView:
-    """Выбрать отдельную категорию краткой карточки."""
-    rows = tuple(
-        (MenuEntry(f"{emoji} {label}", f"menu:stats:short:{key}"),)
-        for key, (emoji, label) in LIST_MEDIA.items()
-    ) + ((MenuEntry("⬅️ Назад", "menu:stats:all"),),)
+def stats_format_view(category: str, period: str = "all") -> MenuView:
+    """Выбрать формат статистики для выбранного периода."""
+    combined = category == "combined"
+    emoji, label = ("📊", "Всё вместе") if combined else LIST_MEDIA[category]
+    route = f"menu:stats:{category}"
+    format_route = f"{route}:current" if period == "current" else route
+    period_label = "За текущий квартал" if period == "current" else "За всё время"
+    title = f"{label} · {period_label}"
     return MenuView(
-        text="🖼 <b>Краткая карточка</b>\nВыбери категорию:", keyboard=_keyboard(rows),
-        artwork="stats",
+        text=f"{emoji} <b>{title}</b>",
+        artwork="stats" if combined else f"lists:{category}",
+        keyboard=_keyboard((
+            (MenuEntry("🖼 Краткие карточки" if combined else "🖼 Краткая карточка", f"{format_route}:short"),),
+            (MenuEntry("📄 Подробный отчёт", f"{format_route}:detail"),),
+            (MenuEntry("⬅️ Назад", route),),
+        )),
     )
 
 

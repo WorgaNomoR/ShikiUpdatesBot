@@ -14,6 +14,7 @@ from datetime import (
 from fractions import Fraction
 from html import escape
 from io import BytesIO
+from math import ceil
 from pathlib import Path
 
 from PIL import (
@@ -23,15 +24,23 @@ from PIL import (
     ImageOps,
 )
 
+from report_plan import (
+    QUARTER_PHOTO_FILENAME,
+    QUARTER_PHOTO_MAX_BYTES,
+)
 from runtime import RESOURCE_ROOT
 from taste_card import (
     CATEGORY_LABELS,
+    QuarterCard,
     TasteCard,
     TasteInput,
     TasteTitle,
     build_taste_card,
 )
-from utils import russian_count_word
+from utils import (
+    quarter_label,
+    russian_count_word,
+)
 
 WIDTH = 1200
 MAX_HEIGHT = 2400
@@ -48,6 +57,7 @@ _SAND, _SLATE = "#AA8D67", "#779197"
 _FORMAT_COLORS = (_BLUE, _SAND, _SLATE, "#565968")
 _STATUS_COLORS = (_BLUE, _SLATE, "#57576F", "#C6AA83", "#736762", "#AD493D")
 _LEFT, _RIGHT, _TEXT_LEFT, _TEXT_RIGHT = 52, 1148, 78, 1122
+_PANEL_GAP = 12
 _AXIS_LABELS = {"genre": "Жанр", "theme": "Тема", "format": "Формат"}
 _AXIS_HEADINGS = {
     "genre": "Средние оценки по жанрам",
@@ -73,7 +83,7 @@ class RenderedTasteCard:
 
 @dataclass(frozen=True)
 class _Layout:
-    rare: bool = True
+    rare_example: bool = True
     two_line_titles: bool = True
     drop_example: bool = True
     years: bool = True
@@ -199,8 +209,8 @@ class _Canvas:
             )
         return self.fonts[size]
 
-    def bounds(self, text, size, bold=False):
-        return self.draw.textbbox((0, 0), text, font=self.font(size), anchor="lt", stroke_width=int(bold))
+    def bounds(self, text, size, bold=False, *, anchor="lt"):
+        return self.draw.textbbox((0, 0), text, font=self.font(size), anchor=anchor, stroke_width=int(bold))
 
     def width(self, text, size, bold=False):
         left, _, right, _ = self.bounds(text, size, bold)
@@ -237,19 +247,32 @@ class _Canvas:
             text = text[cut:].lstrip()
         return result
 
-    def text(self, x, y, text, size=34, color=_INK, *, align="left", bold=False, width=None, middle=False):
+    def text(
+        self, x, y, text, size=34, color=_INK, *,
+        align="left", bold=False, width=None, middle=False, baseline=False,
+    ):
         if width is not None and self.width(text, size, bold) > width:
             text = self.wrap(text, size, width, 1, bold=bold)[0]
-        left, top, right, bottom = self.bounds(text, size, bold)
+        anchor = "ls" if baseline else "lt"
+        left, top, right, bottom = self.bounds(text, size, bold, anchor=anchor)
         height = (bottom - top) / 2
         x_offset = left if align == "left" else right if align == "right" else (left + right) / 2
         if middle:
             y -= height / 2
+        y_offset = 0 if baseline else top
         self.draw.text(
-            (round(x * 2 - x_offset), round(y * 2 - top)), text, font=self.font(size), fill=color,
-            anchor="lt", stroke_width=int(bold), stroke_fill=color,
+            (round(x * 2 - x_offset), round(y * 2 - y_offset)), text, font=self.font(size), fill=color,
+            anchor=anchor, stroke_width=int(bold), stroke_fill=color,
         )
-        return y + height
+        return y + (bottom / 2 if baseline else height)
+
+    def block_height(self, lines, size, bold=False):
+        return sum(self.height(line, size, bold) for line in lines) + 4 * (len(lines) - 1)
+
+    def centered_block(self, x, center, lines, size, color=_INK, *, align="left", bold=False):
+        top = center - self.block_height(lines, size, bold) / 2
+        for line in lines:
+            top = self.text(x, top, line, size, color, align=align, bold=bold) + 4
 
     def box(self, left, top, right, bottom, color, radius=0, outline=None):
         if right <= left or bottom <= top:
@@ -280,48 +303,51 @@ class _Canvas:
         self.text(52, 31, f"{CATEGORY_LABELS[source.category]} · За всё время", 37, _DARK_BLUE, bold=True)
         self.text(52, 88, "Статистика профиля", 76, bold=True, width=889)
         self.text(52, 184, f"{source.profile} в Shikimori", 35, _MUTED, width=889)
-        self.panel(240, 368)
         baseline = card.preferences.baseline
-        for i, (label, value) in enumerate((
+        return self.summary((
             ("В списке", len(source.titles)), (statuses[0], card.overview.statuses[0]),
             ("Брошено", card.dropping.dropped), ("Средний балл", _number(baseline) if baseline else "—"),
-        )):
+        ))
+
+    def summary(self, columns):
+        self.panel(233, 361)
+        for i, (label, value) in enumerate(columns):
             left = _TEXT_LEFT + i * 270
             if i:
-                self.box(left - 17, 262, left - 16, 345, _LINE)
-            self.text(left, 255, str(value), 57, _RED if i == 2 and value else _DARK_BLUE, bold=True, width=248)
-            self.text(left, 319, label, 32, width=250)
-        return 386
+                self.box(left - 17, 255, left - 16, 338, _LINE)
+            self.text(left, 297, str(value), 57, _RED if label == "Брошено" and value else _DARK_BLUE,
+                      bold=True, width=248, baseline=True)
+            self.text(left, 337, label, 32, width=250, baseline=True)
+        return 361 + _PANEL_GAP
 
     def charts(self, y, card):
         formats = card.overview.formats
-        end = y + (150 if len(formats) == 1 and not card.rated else 276)
+        end = y + (264 if card.rated else 252)
         self.panel(y, end, _LEFT, 580)
         self.panel(y, end, 602, _RIGHT)
         self.text(78, y + 22, "Форматы", 42, bold=True)
         self.text(628, y + 22, "Личные оценки", 42, bold=True)
         total = len(card.source.titles)
-        if len(formats) == 1:
-            self.text(78, y + 92, "Все тайтлы · " + formats[0][0].lower(), 35, _MUTED, width=477)
-        else:
-            start = 0
-            for index, ((label, count), color) in enumerate(zip(formats, _FORMAT_COLORS)):
-                finish = start + count
-                self.draw.pieslice(
-                    (156, (y + 87) * 2, 516, (y + 267) * 2),
-                    start=360 * start / total - 90, end=360 * finish / total - 90, fill=color,
-                )
-                start = finish
-                top = y + 91 + index * 44
-                self.box(279, top + 6, 299, top + 25, color, 4)
-                self.text(310, top, label, 33, width=148)
-                self.text(552, top, _percent(Fraction(count, total)), 31, _DARK_BLUE, align="right", width=94)
-            self.dot(168, y + 177, 57, _PAPER)
+        center = (y + 72 + end) // 2
+        start = 0
+        for index, ((label, count), color) in enumerate(zip(formats, _FORMAT_COLORS)):
+            finish = start + count
+            self.draw.pieslice(
+                (164, (center - 86) * 2, 508, (center + 86) * 2),
+                start=360 * start / total - 90, end=360 * finish / total - 90, fill=color,
+            )
+            start = finish
+            row = center + (2 * index + 1 - len(formats)) * 21
+            self.box(279, row - 10, 299, row + 10, color, 4)
+            self.text(310, row, label, 33, width=148, middle=True)
+            self.text(552, row, _percent(Fraction(count, total)), 31, _DARK_BLUE,
+                      align="right", width=94, middle=True)
+        self.dot(168, center, 56, _PAPER)
         if not card.rated:
-            self.text(628, y + 92, "Пока нет личных оценок", 35, _MUTED, width=494)
-            return end + 18
+            self.text(628, center, "Пока нет личных оценок", 35, _MUTED, width=494, middle=True)
+            return end + _PANEL_GAP
 
-        top, bottom, left, step = y + 102, y + 219, 694, 42
+        top, bottom, left, step = y + 100, y + 211, 694, 42
         maximum = max(card.histogram)
         ceiling = (maximum + 4) // 5 * 5
         for count in (0, ceiling // 2, ceiling):
@@ -334,14 +360,14 @@ class _Canvas:
             if count:
                 height = max(1, round((bottom - top) * count / ceiling))
                 self.box(x + 6, bottom - height, x + 36, bottom, _RED if index < 4 else _BLUE, 3)
-            self.text(x + step / 2, y + 238, str(index + 1), 29, _MUTED, align="center")
-        return end + 18
+            self.text(x + step / 2, y + 229, str(index + 1), 29, _MUTED, align="center")
+        return end + _PANEL_GAP
 
     def statuses(self, y, card, labels):
         rows = [(count, label, color) for count, label, color in zip(
             card.overview.statuses, labels, _STATUS_COLORS,
         ) if count]
-        end = y + 110 + 48 * ((len(rows) + 2) // 3)
+        end = y + 108 + 42 * ((len(rows) + 2) // 3)
         self.panel(y, end)
         self.text(_TEXT_LEFT, y + 21, "Что в списке", 42, bold=True)
         seen = 0
@@ -350,49 +376,49 @@ class _Canvas:
             seen += count
             right = _TEXT_LEFT + round(1044 * seen / len(card.source.titles))
             self.box(left, y + 77, right, y + 94, color)
-            x, top = _TEXT_LEFT + 351 * (i % 3), y + 112 + 48 * (i // 3)
-            self.box(x, top + 6, x + 17, top + 23, color, 3)
-            self.text(x + 27, top, f"{label} {count}", 32, width=314)
-        return end + 18
+            x, center = _TEXT_LEFT + 351 * (i % 3), y + 121 + 42 * (i // 3)
+            self.box(x, center - 9, x + 18, center + 9, color, 3)
+            self.text(x + 27, center, f"{label} {count}", 32, width=314, middle=True)
+        return end + _PANEL_GAP
 
     def _single(self, y, title, detail):
         heading_size = 39
-        detail_width = 625
-        heading_width = _TEXT_RIGHT - _TEXT_LEFT - detail_width - 18
+        heading_width = 500
+        detail_width = _TEXT_RIGHT - _TEXT_LEFT - heading_width - 18
         title = self.wrap(title, heading_size, heading_width, 2, bold=True)
         detail = self.wrap(detail, 32, detail_width, 2)
-        end = y + max(len(title) * 44, len(detail) * 38) + 46
+        height = ceil(max(self.block_height(title, heading_size, True), self.block_height(detail, 32)))
+        end = y + height + 44
         self.panel(y, end)
-        for index, line in enumerate(title):
-            self.text(_TEXT_LEFT, y + 22 + 44 * index, line, heading_size, bold=True)
-        for index, line in enumerate(detail):
-            self.text(_TEXT_RIGHT, y + 27 + 38 * index, line, 32, _MUTED, align="right")
-        return end + 18
+        center = y + 22 + height / 2
+        self.centered_block(_TEXT_LEFT, center, title, heading_size, bold=True)
+        self.centered_block(_TEXT_RIGHT, center, detail, 32, _MUTED, align="right")
+        return end + _PANEL_GAP
 
-    def genres(self, y, card):
-        data = card.overview
-        if not data.genres:
-            return self._single(y, "Жанры", "Пока нет данных о жанрах")
-        end = y + 88 + 41 * len(data.genres)
+    def genres(self, y, category, total, genres, known_genres):
+        title = "Жанры просмотренного" if category == "anime" else "Жанры прочитанного"
+        coverage = f"Жанры известны у {known_genres} из {total} тайтлов"
+        if not genres:
+            return self._single(y, title, coverage if total else "Пока нет завершённых тайтлов")
+        end = y + 72 + 39 * len(genres)
         self.panel(y, end)
-        self.text(_TEXT_LEFT, y + 19, "Частые жанры", 42, bold=True)
-        total = len(card.source.titles)
+        self.text(_TEXT_LEFT, y + 36, title, 39, bold=True, width=505, middle=True)
         overlap = "У тайтла может быть несколько жанров"
-        if data.known_genres < total:
-            self.text(_TEXT_RIGHT, y + 16, f"Жанры известны у {data.known_genres} из {total} тайтлов",
-                      23, _MUTED, align="right", width=601)
-            self.text(_TEXT_RIGHT, y + 44, overlap, 23, _MUTED, align="right", width=601)
+        if known_genres < total:
+            self.text(_TEXT_RIGHT, y + 25, coverage, 23, _MUTED, align="right", width=525, middle=True)
+            self.text(_TEXT_RIGHT, y + 49, overlap, 23, _MUTED, align="right", width=525, middle=True)
         else:
-            self.text(_TEXT_RIGHT, y + 27, overlap, 29, _MUTED, align="right", width=601)
-        for index, (label, count) in enumerate(data.genres):
-            top = y + 74 + index * 41
-            ratio = Fraction(count, data.known_genres)
-            self.text(_TEXT_LEFT, top, label, 34, bold=True, width=296)
-            self.bar(397, 804, top + 12, ratio, _BLUE)
+            self.text(_TEXT_RIGHT, y + 36, overlap, 25, _MUTED, align="right", width=525, middle=True)
+        for index, (label, count) in enumerate(genres):
+            center = y + 76 + index * 39
+            ratio = Fraction(count, known_genres)
+            self.text(_TEXT_LEFT, center, label, 34, bold=True, width=296, middle=True)
+            self.bar(397, 804, center - 7, ratio, _BLUE)
             unit = russian_count_word(count, "тайтл", "тайтла", "тайтлов")
-            self.text(997, top + 3, f"{count} {unit}", 28, _MUTED, align="right", width=183)
-            self.text(_TEXT_RIGHT, top, _percent(ratio), 33, _DARK_BLUE, bold=True, align="right", width=119)
-        return end + 18
+            self.text(997, center, f"{count} {unit}", 28, _MUTED, align="right", width=183, middle=True)
+            self.text(_TEXT_RIGHT, center, _percent(ratio), 33, _DARK_BLUE, bold=True,
+                      align="right", width=119, middle=True)
+        return end + _PANEL_GAP
 
     def preferences(self, y, card):
         data = card.preferences
@@ -403,32 +429,33 @@ class _Canvas:
             return self._single(y, "Предпочтения", message) if card.rated else y
         axes = {row.group.axis for row in rows}
         heading = _AXIS_HEADINGS[next(iter(axes))] if len(axes) == 1 else "Предпочтения профиля"
-        end = y + 91 + 70 * len(rows)
+        end = y + 74 + 65 * len(rows)
         self.panel(y, end)
-        self.text(_TEXT_LEFT, y + 21, heading, 40, bold=True, width=638)
-        self.text(_TEXT_RIGHT, y + 28, "Средний балл профиля " + _number(data.baseline),
-                  28, _MUTED, align="right", width=404)
+        self.text(_TEXT_LEFT, y + 39, heading, 40, bold=True, width=638, middle=True)
+        self.text(_TEXT_RIGHT, y + 39, "Средний балл профиля " + _number(data.baseline),
+                  28, _MUTED, align="right", width=404, middle=True)
         left, right = 398, 789
         reference = left + round((right - left) * (data.baseline - 1) / 9)
         for index, item in enumerate(rows):
-            top = y + 80 + index * 70
+            center = y + 82 + index * 65
             color = _DARK_BLUE if item.delta > 0 else _RED
-            self.text(_TEXT_LEFT, top, item.group.label, 39, bold=True, width=296)
+            self.text(_TEXT_LEFT, center, item.group.label, 39, bold=True, width=296, middle=True)
             count = len(item.group.titles)
             label = f"{count} {russian_count_word(count, 'оценка', 'оценки', 'оценок')}"
             if len(axes) > 1:
                 label = f"{_AXIS_LABELS[item.group.axis]} · {label}"
-            self.text(_TEXT_LEFT, top + 44, label, 24, _MUTED, width=296)
+            self.text(_TEXT_LEFT, center + 32, label, 24, _MUTED, width=296, middle=True)
             mark = left + round((right - left) * (item.mean - 1) / 9)
-            self.box(left, top + 21, right, top + 28, _TRACK, 4)
-            self.box(min(mark, reference), top + 20, max(mark, reference), top + 29, color, 4)
-            self.box(reference, top + 9, reference + 1, top + 41, _MUTED)
-            self.dot(mark, top + 25, 7, color)
-            self.text(868, top + 2, _number(item.mean), 48, color, bold=True, align="center", width=126)
+            self.box(left, center - 4, right, center + 4, _TRACK, 4)
+            self.box(min(mark, reference), center - 5, max(mark, reference), center + 5, color, 4)
+            self.box(reference, center - 16, reference + 1, center + 16, _MUTED)
+            self.dot(mark, center, 7, color)
+            self.text(868, center, _number(item.mean), 48, color, bold=True,
+                      align="center", width=126, middle=True)
             direction = "выше" if item.delta > 0 else "ниже"
-            self.text(_TEXT_RIGHT, top + 11, f"на {_number(abs(item.delta))} {direction}",
-                      31, color, align="right", width=190)
-        return end + 18
+            self.text(_TEXT_RIGHT, center, f"на {_number(abs(item.delta))} {direction}",
+                      31, color, align="right", width=190, middle=True)
+        return end + _PANEL_GAP
 
     def comparison(self, y, card, lines):
         rows = tuple(row for row in (card.above, card.below) if row is not None)
@@ -447,10 +474,10 @@ class _Canvas:
         for row in rows:
             label = ("Брошено · " if row.title.status == "dropped" else "") + row.title.title
             wrapped = self.wrap(label, 29, 470, lines)
-            height = sum(self.height(line, 29) + 4 for line in wrapped)
+            height = ceil(self.block_height(wrapped, 29))
             title_rows.append((row, wrapped, max(53, height)))
         top = round(head_bottom + 28)
-        end = top + round(sum(height + 16 for _, _, height in title_rows))
+        end = top + sum(height + 13 for _, _, height in title_rows)
         self.panel(y, end)
         self.text(_TEXT_LEFT, y + 21, heading, 40, bold=True, width=707)
         marker = "#4D5053"
@@ -461,10 +488,8 @@ class _Canvas:
             self.dot(x, center, 9, fill, outline)
             self.text(x + 17, center, label, 25, _MUTED, middle=True)
         for index, (row, wrapped, height) in enumerate(title_rows):
-            cursor = top
-            for line in wrapped:
-                cursor = self.text(_TEXT_LEFT, cursor, line, 29) + 4
-            center = top + 25
+            center = top + height / 2
+            self.centered_block(_TEXT_LEFT, center, wrapped, 29)
             color = _DARK_BLUE if row.delta > 0 else _RED
             left, right = 591, 1006
             profile = left + round((right - left) * row.title.score / 10)
@@ -480,64 +505,139 @@ class _Canvas:
                       align="right", middle=True, bold=True, width=83)
             if index + 1 < len(title_rows):
                 self.box(_TEXT_LEFT, top + height + 5, _TEXT_RIGHT, top + height + 6, _TRACK)
-            top += height + 16
+            top += height + 13
             self.examples.append(row.title)
-        return end + 18
+        return end + _PANEL_GAP
 
     def dropping(self, y, card, example):
         data = card.dropping
         if not data.total:
             return y
-        if data.pattern is None:
+        legend = "Среди завершённых и брошенных тайтлов"
+        legend_center = y + 120
+        legend_height = max(self.height("0%", 23), self.height("100%", 23), self.height(legend, 25))
+        detail_top = legend_center + ceil(legend_height / 2) + 15
+        if data.pattern:
+            group_heading = "Что доводилось бросать чаще"
+            group_center = detail_top + ceil(self.height(group_heading, 33, True)) + 25
+            end = group_center + 24
+            if example:
+                example_label = self.wrap("Пример · " + data.pattern.example.title, 29, 1044, 1)[0]
+                example_top = group_center + 26
+                end = example_top + ceil(self.height(example_label, 29)) + 17
+        else:
             state = "Направление не выделяется" if data.state == "neutral" else "Для сравнения групп мало данных"
-            return self._single(
-                y, "Доля брошенных",
-                f"{data.dropped} из {data.total} завершённых и брошенных · {_percent(data.rate)}. {state}.",
-            )
+            end = detail_top + ceil(self.height(state, 25)) + 17
 
-        subtitle = "Среди завершённых и брошенных тайтлов"
-        data_y = y + 68 + self.height(subtitle, 28) + 33
-        label = "Пример · " + data.pattern.example.title
-        shortened = self.wrap(label, 29, 1044, 1)[0]
-        example_y = data_y + 111
-        end = round(example_y + (self.height(shortened, 29) if example else 0) + 21)
         self.panel(y, end)
-        self.text(_TEXT_LEFT, y + 21, "Что доводилось бросать чаще", 40, bold=True)
-        self.text(_TEXT_LEFT, y + 68, subtitle, 28, _MUTED)
-        for index, (group, dropped, total, color) in enumerate((
-            (data.pattern.group.label, data.pattern.dropped, len(data.pattern.group.titles), _RED),
-            ("В целом", data.dropped, data.total, _BLUE),
-        )):
-            top = data_y + index * 53
-            ratio = Fraction(dropped, total)
-            self.text(_TEXT_LEFT, top + 2, group, 38, bold=index == 0, width=283)
-            self.bar(379, 795, top + 13, ratio, color, 18)
-            self.text(969, top + 4, f"{dropped} из {total}", 31, _MUTED, align="right", width=161)
-            self.text(_TEXT_RIGHT, top, _percent(ratio), 41, color, bold=True, align="right", width=143)
-        if example:
-            self.text(_TEXT_LEFT, example_y, shortened, 29, _MUTED)
-            self.examples.append(data.pattern.example)
-        return end + 18
+        center = y + 47
+        self.text(_TEXT_LEFT, center, "Доля брошенных", 40, bold=True, middle=True)
+        percentage = _percent(data.rate)
+        count_label = f"{data.dropped} из {data.total}"
+        count_size = 30
+        percentage_right = _TEXT_RIGHT - self.width(count_label, count_size) - 32
+        self.text(percentage_right, center, percentage, 47, _RED, align="right", bold=True, middle=True)
+        self.text(_TEXT_RIGHT, center, count_label, count_size, _MUTED, align="right", middle=True)
+        left, right, axis = _TEXT_LEFT + 12, _TEXT_RIGHT - 12, y + 96
+        self.bar(left, right, axis - 4, data.rate, _RED, 8)
+        self.dot(left + round((right - left) * data.rate), axis, 9, _RED)
+        self.text(left, legend_center, "0%", 23, _MUTED, middle=True)
+        self.text(right, legend_center, "100%", 23, _MUTED, align="right", middle=True)
+        self.text(WIDTH / 2, legend_center, legend, 25, _MUTED, align="center", middle=True)
+
+        if data.pattern:
+            pattern = data.pattern
+            self.text(_TEXT_LEFT, detail_top, group_heading, 33, bold=True)
+            total = len(pattern.group.titles)
+            ratio = Fraction(pattern.dropped, total)
+            center = group_center
+            self.text(_TEXT_LEFT, center, pattern.group.label, 35, bold=True, width=283, middle=True)
+            self.bar(379, 795, center - 8, ratio, _RED, 16)
+            self.text(969, center, f"{pattern.dropped} из {total}", 31, _MUTED,
+                      align="right", width=161, middle=True)
+            self.text(_TEXT_RIGHT, center, _percent(ratio), 39, _RED,
+                      bold=True, align="right", width=143, middle=True)
+            if example:
+                self.text(_TEXT_LEFT, example_top, example_label, 29, _MUTED)
+                self.examples.append(pattern.example)
+        else:
+            self.text(_TEXT_LEFT, detail_top, state, 25, _MUTED)
+        return end + _PANEL_GAP
+
+    def decade_axis(self, center, years, decade):
+        first, last = years[0] // 10 * 10, years[-1] // 10 * 10
+        left, right = _TEXT_LEFT + 54, _TEXT_RIGHT - 54
+        self.box(left, center - 2, right, center + 2, _LINE, 2)
+        selected = left + round((right - left) * Fraction(decade - first, last - first))
+        ticks = range(first, last + 1, 10) if last - first <= 70 else sorted({first, decade, last})
+        for tick in ticks:
+            x = left + round((right - left) * Fraction(tick - first, last - first))
+            active = tick == decade
+            color = _DARK_BLUE if active else _MUTED
+            self.dot(x, center, 9 if active else 4, color)
+            if active or abs(x - selected) >= 105:
+                self.text(x, center + 21, f"{tick}-е", 25, color,
+                          align="center", middle=True, bold=active)
 
     def diversity(self, y, card, options):
         data = card.diversity
-        if options.years and data.years:
+        release_span = ""
+        if data.years:
             first, last = data.years[0], data.years[-1]
+            release_span = str(first) if first == last else f"{first}–{last}"
+        if options.years and release_span:
             self.panel(y, y + 66)
-            self.text(_TEXT_LEFT, y + 20, "Годы выпуска оценённых тайтлов", 35, bold=True, width=730)
-            self.text(_TEXT_RIGHT, y + 16, str(first) if first == last else f"{first}–{last}",
-                      41, _DARK_BLUE, align="right", width=283)
-            y += 84
-        if options.rare and data.rare and all(title.id != data.rare.id for title in self.examples):
-            label = ("брошено · " if data.rare.status == "dropped" else "") + data.rare.title
-            y = self._single(y, f"Редкость · {data.rare_label}", label)
-            self.examples.append(data.rare)
-        return y
+            self.text(_TEXT_LEFT, y + 33, "Годы выпуска оценённых тайтлов", 35,
+                      bold=True, width=730, middle=True)
+            self.text(_TEXT_RIGHT, y + 33, release_span, 41, _DARK_BLUE,
+                      align="right", width=283, middle=True)
+            y += 66 + _PANEL_GAP
 
-    def footer(self, y, card):
+        rare = data.rare
+        if rare is None:
+            return y
+
+        era = rare.decade is not None
+        heading = "Редкое десятилетие" if era else "Редкий формат"
+        label = self.wrap(rare.label, 42, 560, 2, bold=True)
+        word = russian_count_word(rare.total, "оценённого", "оценённых", "оценённых")
+        sample = (f"{rare.count} из {rare.total} {word}",)
+        if era:
+            sample += ("с известным годом",)
+        readout_height = ceil(max(self.block_height(label, 42, True), self.block_height(sample, 28)))
+        center = y + 51 + readout_height / 2
+        axis = y + 66 + readout_height
+        example_y = axis + (43 if era else 23)
+        end = example_y
+        if options.rare_example:
+            name = ("брошено · " if rare.example.status == "dropped" else "") + rare.example.title
+            lines = self.wrap(name, 31, 875, 2 if options.two_line_titles else 1)
+            example_height = ceil(max(self.height("Пример", 28), self.block_height(lines, 31)))
+            end += example_height + 18
+        self.panel(y, end)
+        self.text(_TEXT_LEFT, y + 28, heading, 34, _MUTED, bold=True, middle=True)
+        if not options.years and release_span:
+            self.text(_TEXT_RIGHT, y + 28, f"Годы выпуска · {release_span}", 25, _MUTED,
+                      align="right", middle=True)
+        self.centered_block(_TEXT_LEFT, center, label, 42, _DARK_BLUE, bold=True)
+        self.centered_block(_TEXT_RIGHT, center, sample, 28, _MUTED, align="right")
+        if era:
+            self.decade_axis(axis, data.years, rare.decade)
+        else:
+            ratio = Fraction(rare.count, rare.total)
+            self.bar(_TEXT_LEFT, 984, axis - 6, ratio, _BLUE, 12)
+            self.text(_TEXT_RIGHT, axis, _percent(ratio), 29, _DARK_BLUE, align="right", middle=True)
+        if options.rare_example:
+            example_center = example_y + example_height / 2
+            self.text(_TEXT_LEFT, example_center, "Пример", 28, _MUTED, middle=True)
+            self.centered_block(224, example_center, lines, 31)
+            self.examples.append(rare.example)
+        return end + _PANEL_GAP
+
+    def footer(self, y, notes):
         self.box(_LEFT, y, 893, y + 1, _LINE)
         cursor = y + 13
-        for note in _footer_notes(card):
+        for note in notes:
             for line in self.wrap(note, 21, 841, 2):
                 cursor = self.text(_LEFT, cursor, line, 21, _MUTED) + 5
         cursor = self.text(_LEFT, cursor + 3, "Made by ShikiUpdatesBot", 27, _DARK_BLUE, bold=True) + 10
@@ -551,16 +651,38 @@ class _Canvas:
         y = self.header(card, labels)
         y = self.charts(y, card)
         y = self.statuses(y, card, labels)
-        y = self.genres(y, card)
+        data = card.overview
+        y = self.genres(y, card.source.category, data.statuses[0], data.genres, data.known_genres)
         y = self.preferences(y, card)
         y = self.comparison(y, card, 2 if options.two_line_titles else 1)
         y = self.dropping(y, card, options.drop_example)
         y = self.diversity(y, card, options)
-        bottom = self.footer(y, card)
+        bottom = self.footer(y, _footer_notes(card))
+        qr_top = y + 5
+        # Нижнее поле уже входит в тихую зону QR. Тексту нужен свой отступ.
+        return round(max(qr_top + qr_height, bottom + 16)), qr_top
+
+    def quarter_layout(self, card, qr_height):
+        period = quarter_label(card.period)
+        self.text(_LEFT, 31, f"{CATEGORY_LABELS[card.category]} · {period}",
+                  37, _DARK_BLUE, bold=True, width=880)
+        self.text(_LEFT, 88, "Статистика квартала", 76, bold=True, width=889)
+        history = ("История квартала может быть неполной · UTC" if card.partial_history
+                   else "История Shikimori · UTC")
+        self.text(_LEFT, 184, history, 35, _MUTED, width=889)
+        completed = "Просмотрено" if card.category == "anime" else "Прочитано"
+        y = self.summary((
+            (completed, card.completed), ("Брошено", card.dropped), ("В планы", card.planned),
+            ("Средний балл", _number(card.mean) if card.mean is not None else "—"),
+        ))
+        y = self.genres(y, card.category, card.completed, card.genres, card.known_genres)
+        notes = (f"Оценено {card.rated} из {card.completed} завершённых.",) if card.completed else ()
+        bottom = self.footer(y, notes)
         return round(max(y + qr_height + 8, bottom) + 16), y + 8
 
     def avatar(self, avatar, logo_path):
-        size, x, y = 170, 978, 35
+        size, y = 170, 35
+        x = _RIGHT - size - 3
         self.box(x - 3, y - 3, x + size + 3, y + size + 3, _PAPER, 22, _LINE)
         art = None
         if avatar:
@@ -582,24 +704,40 @@ class _Canvas:
         self.image.paste(tile, (x * 2, y * 2), mask)
 
 
+def _card_resources(resource_root):
+    assets = resource_root / "assets" / "taste-card"
+    with Image.open(assets / "repository-qr.png") as asset:
+        qr = asset.convert("RGBA")
+    ink = qr.getchannel("A").getbbox()
+    if qr.size != (246, 246) or ink != (24, 24, 222, 222):
+        raise TasteRenderError("qr_geometry")
+    return _Canvas(assets / FONT_NAME), assets / "logo.png", qr, _RIGHT - ink[2]
+
+
+def _encode_jpeg(canvas, height, qr, qr_x, qr_y, max_bytes, *, optimize=False):
+    image = canvas.image.resize((WIDTH, height), Image.Resampling.LANCZOS)
+    image.paste(qr, (qr_x, qr_y), qr)
+    for quality in (92, 85, 78):
+        with BytesIO() as output:
+            image.save(output, format="JPEG", quality=quality, subsampling=0, optimize=optimize)
+            content = output.getvalue()
+        if len(content) <= max_bytes:
+            return content
+    raise TasteRenderError("image_size")
+
+
 def render_taste_card(
     card: TasteCard, *, avatar: bytes | None = None, resource_root: Path = RESOURCE_ROOT,
 ) -> RenderedTasteCard:
     """Измерить макет, уместить его в лимит и собрать одну пару JPEG и HTML."""
     if not card.available:
         raise TasteRenderError("unavailable_card")
-    assets = resource_root / "assets" / "taste-card"
     try:
-        with Image.open(assets / "repository-qr.png") as asset:
-            qr = asset.convert("RGBA")
-        ink = qr.getchannel("A").getbbox()
-        if qr.size != (246, 246) or ink != (24, 24, 222, 222):
-            raise TasteRenderError("qr_geometry")
-        canvas = _Canvas(assets / FONT_NAME)
+        canvas, logo, qr, qr_x = _card_resources(resource_root)
         options = _Layout()
         height, qr_y = canvas.layout(card, options, qr.height)
         # Второстепенные примеры, переносы и диапазон лет уступают место основным числам.
-        for field in ("rare", "two_line_titles", "drop_example", "years"):
+        for field in ("years", "two_line_titles", "rare_example", "drop_example"):
             if height <= MAX_HEIGHT:
                 break
             options = replace(options, **{field: False})
@@ -608,17 +746,30 @@ def render_taste_card(
             raise TasteRenderError("image_height")
         canvas.allocate(height)
         canvas.layout(card, options, qr.height)
-        canvas.avatar(avatar, assets / "logo.png")
-        image = canvas.image.resize((WIDTH, height), Image.Resampling.LANCZOS)
-        image.paste(qr, (_RIGHT - ink[2], qr_y), qr)
+        canvas.avatar(avatar, logo)
+        content = _encode_jpeg(canvas, height, qr, qr_x, qr_y, MAX_BYTES)
+        return RenderedTasteCard(content, caption_for(canvas.examples), WIDTH, height)
+    except (OSError, ValueError, OverflowError) as error:
+        if isinstance(error, TasteRenderError):
+            raise
+        raise TasteRenderError("local_render") from error
 
-        for quality in (92, 85, 78):
-            output = BytesIO()
-            image.save(output, format="JPEG", quality=quality, subsampling=0)
-            content = output.getvalue()
-            if len(content) <= MAX_BYTES:
-                return RenderedTasteCard(content, caption_for(canvas.examples), WIDTH, height)
-        raise TasteRenderError("image_size")
+
+def render_quarter_card(card: QuarterCard, *, resource_root: Path = RESOURCE_ROOT) -> RenderedTasteCard:
+    """Сформировать короткое фото квартала, пригодное для хранения в плане доставки."""
+    if not card.available:
+        raise TasteRenderError("unavailable_card")
+    try:
+        canvas, logo, qr, qr_x = _card_resources(resource_root)
+        height, qr_y = canvas.quarter_layout(card, qr.height)
+        if height > MAX_HEIGHT:
+            raise TasteRenderError("image_height")
+        canvas.allocate(height)
+        canvas.quarter_layout(card, qr.height)
+        canvas.avatar(None, logo)
+        content = _encode_jpeg(canvas, height, qr, qr_x, qr_y, QUARTER_PHOTO_MAX_BYTES, optimize=True)
+        caption = f"{CATEGORY_LABELS[card.category]} · {quarter_label(card.period)}\n{PROJECT_URL}"
+        return RenderedTasteCard(content, caption, WIDTH, height, QUARTER_PHOTO_FILENAME)
     except (OSError, ValueError, OverflowError) as error:
         if isinstance(error, TasteRenderError):
             raise

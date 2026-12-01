@@ -33,14 +33,14 @@ async def event_time_env(backup_env, monkeypatch):
     return backup_env
 
 
-def _append(history_id, source, event_type="completed", score=8, target=None):
+def _append(history_id, source, event_type="completed", score=8, target=None, *, media="anime", kind="tv"):
     journal = storage.load_event_journal()
     event = normalize_history_event(
         {
             "id": history_id,
             "created_at": source,
             "description": "Просмотрено",
-            "target": {"id": target or history_id, "kind": "tv", "name": f"Title {history_id}"},
+            "target": {"id": target or history_id, "type": media, "kind": kind, "name": f"Title {history_id}"},
         },
         "2026-10-01T00:00:00+00:00",
     )
@@ -373,7 +373,7 @@ def test_removed_source_score_never_falls_back_to_today_export():
 
 
 @pytest.mark.asyncio
-async def test_v3_unsupported_rich_rebinds_exact_revision_map_before_html(event_time_env):
+async def test_v4_rich_fallback_keeps_cards_and_rebinds_exact_revision_map(event_time_env):
     from aiogram.exceptions import TelegramNotFound
     from aiogram.methods import SendRichMessage
 
@@ -388,8 +388,10 @@ async def test_v3_unsupported_rich_rebinds_exact_revision_map_before_html(event_
     bot.send_rich_message.side_effect = unsupported
     cur = await handlers.rotate_quarter_if_needed(bot, {}, storage._empty_stats_all(), resync=False)
     pending = cur["pending_quarter_delivery"]
-    assert pending["version"] == 3
-    assert all(unit["transport"] == "html" for unit in pending["report_units"])
+    assert pending["version"] == 4
+    assert all(unit["transport"] == "html" for unit in pending["report_units"][:-1])
+    assert pending["report_units"][-1]["transport"] == "photo"
+    bot.send_photo.assert_awaited_once()
     assert cur["event_time"]["report_ack"]["plan_id"] == pending["plan_id"]
     assert cur["event_time"]["report_ack"]["revisions"] == pending["event_time_revisions"]
     assert cur["event_time"]["periods"]["2026-Q1"]["announced_revision"] == 1
@@ -446,7 +448,7 @@ async def test_pre_migration_quarter_cache_retains_original_totals(event_time_en
 
 
 @pytest.mark.asyncio
-async def test_uncertain_v3_plan_retains_corrections_through_restore_and_later_rejection(
+async def test_uncertain_v4_plan_retains_corrections_through_restore_and_later_rejection(
     event_time_env, monkeypatch,
 ):
     from aiogram.exceptions import TelegramNotFound
@@ -464,7 +466,7 @@ async def test_uncertain_v3_plan_retains_corrections_through_restore_and_later_r
     await handlers.rotate_quarter_if_needed(bot, {}, storage._empty_stats_all(), resync=False)
     cur = storage.load_stats_current(strict=True)
     plan = cur["pending_quarter_delivery"]
-    assert plan["version"] == 3 and plan["delivery_uncertain"] is True
+    assert plan["version"] == 4 and plan["delivery_uncertain"] is True
     assert plan["next_unit"] == 0
     assert cur["event_time"]["periods"]["2026-Q1"]["announced_revision"] == 0
     handlers.send_backup.assert_not_awaited()
@@ -485,3 +487,60 @@ async def test_uncertain_v3_plan_retains_corrections_through_restore_and_later_r
     assert final["pending_quarter_delivery"] is None
     assert final["event_time"]["periods"]["2026-Q1"]["announced_revision"] == 1
     handlers.send_backup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed_photos", [0, 1])
+async def test_quarter_card_delivery_restores_suffix_after_full_report(event_time_env, monkeypatch, completed_photos):
+    from report_plan import frozen_photo_bytes
+
+    _append(2, "2026-01-01T00:00:00Z")
+    _append(3, "2026-01-02T00:00:00Z", media="manga", kind="manga")
+    _append(4, "2026-01-03T00:00:00Z", media="manga", kind="novel")
+    await handlers._drain_history_journal(AsyncMock())
+    bot = AsyncMock()
+    bot.send_photo.side_effect = [object()] * completed_photos + [RuntimeError("interrupted")]
+    cur = await handlers.rotate_quarter_if_needed(bot, {}, storage._empty_stats_all(), resync=False)
+    plan = cur["pending_quarter_delivery"]
+    assert plan["version"] == 4 and plan["old_period"] == "2026-Q1"
+    photos = plan["report_units"][-3:]
+    assert [unit["caption"].split(" · ")[0] for unit in photos] == ["Аниме", "Манга", "Ранобэ"]
+    assert all("январь — март 2026" in unit["caption"] for unit in photos)
+    prefix = len(plan["report_units"]) - len(photos)
+    assert plan["next_unit"] == prefix + completed_photos
+    assert all(call[0] in {"send_message", "send_rich_message"} for call in bot.mock_calls[:prefix])
+    assert all(call[0] == "send_photo" for call in bot.mock_calls[prefix:])
+    handlers.send_backup.assert_not_awaited()
+
+    await backup.restore_backup_zip(_archive())
+    assert storage.load_stats_current(strict=True)["pending_quarter_delivery"] == plan
+    render = AsyncMock(return_value=())
+    monkeypatch.setattr("handlers.freeze_quarter_card_units", render)
+    resumed = AsyncMock()
+    final = await handlers.rotate_quarter_if_needed(resumed, {}, {}, resync=False)
+    render.assert_not_called()
+    resumed.send_message.assert_not_awaited()
+    resumed.send_rich_message.assert_not_awaited()
+    assert [call.kwargs["photo"].data for call in resumed.send_photo.await_args_list] == [
+        frozen_photo_bytes(unit) for unit in photos[completed_photos:]
+    ]
+    assert final["pending_quarter_delivery"] is None
+    assert final["event_time"]["periods"]["2026-Q1"]["announced_revision"] == plan["event_time_revisions"]["2026-Q1"]
+    handlers.send_backup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_quarter_cards_leave_room_for_detailed_report_and_backup(event_time_env, monkeypatch, caplog):
+    _append(2, "2026-01-01T00:00:00Z")
+    await handlers._drain_history_journal(AsyncMock())
+    monkeypatch.setattr("storage.JOURNAL_MAX_BYTES", 20 * 1024)
+
+    bot = AsyncMock()
+    cur = await handlers.rotate_quarter_if_needed(bot, {}, storage._empty_stats_all(), resync=False)
+
+    bot.send_rich_message.assert_awaited()
+    bot.send_photo.assert_not_awaited()
+    assert "карточка не поместилась" in caplog.text
+    handlers.send_backup.assert_awaited_once()
+    assert cur["pending_quarter_delivery"] is None
+    assert cur["event_time"]["periods"]["2026-Q1"]["announced_revision"] == 1

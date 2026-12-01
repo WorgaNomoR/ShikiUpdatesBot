@@ -267,7 +267,7 @@ Only `/start` is advertised; historical commands and inline handlers remain hidd
 
 `main.py` sets `FSMStrategy.USER_IN_CHAT`. Process-local menus bind initiator, chat and control-message ID; the main menu additionally binds current screen/origin and expected subscription target. Every transition validates those bindings and allowed screen; stale, forged, missing or `InaccessibleMessage` controls fail before progress, state change or report work. Back targets the immediate parent; root Close clears state. Restart/expiry requires a new menu. All `menu:*` callbacks are registration-neutral; each owner callback independently requires owner plus private chat, as do its rendered buttons.
 
-`main_menu.py` retains complete fallback text for every allowlisted versioned JPEG. All Statistics screens reuse `assets/main-menu/stats-v1.jpg`. Missing/empty artwork opens text; rejected media invalidates its process-local `file_id`. Initial rejection falls back to text; rejected photo-to-photo navigation replaces the control with text, rebinds its ID, then removes the obsolete photo. Ambiguous transport failures do not send an alternative. Text sessions stay text-only, and owner prompts edit their current caption/text rather than creating another FSM implementation.
+`main_menu.py` retains complete fallback text for every allowlisted versioned JPEG. The Statistics category chooser and combined screens use `assets/main-menu/stats-v1.jpg` without a photo caption. Individual period and format screens reuse the packaged Anime/Manga/Ranobe artwork keyed by `lists:<category>` without a photo caption. Missing/empty artwork opens text; rejected media invalidates its process-local `file_id`. Initial rejection falls back to text; rejected photo-to-photo navigation replaces the control with text, rebinds its ID, then removes the obsolete photo. Ambiguous transport failures do not send an alternative. Text sessions stay text-only, and owner prompts edit their current caption/text rather than creating another FSM implementation.
 
 Terminal reports/documents/results clear state before best-effort removal of control and `/start` anchor, then delegate existing use-cases. Cleared state makes replay inert; cleanup failure cannot suppress the selected action. Lists retain the control for their shared progress lifecycle below. Owner tools reuse picker, broadcast, directory, fact-bank and backup flows; information-card refresh already serves the hidden `/version` operation. The hidden `/stats` command opens the same session-bound statistics screen, without reading subscriptions. The top-level achievements button and hidden `/achievs` directly deliver one combined report without an intermediate submenu. All unified submenus offer Back to the parent; only home offers Close. `/stats all` retains its direct report path; the old `stats:*` callbacks and registry remain compatible entrypoints for the former report controls.
 
@@ -787,15 +787,23 @@ Evidence: [report model tests](tests/test_report_model.py), [shared title tests]
 
 ### Short statistics cards
 
-Statistics → All time is a public session-bound choice between a short card and the existing
-detailed report. The short card opens an Anime/Manga/Ranobe picker. Back returns to the immediate
-parent on both screens. The current quarter, direct `/stats all` and former report callbacks use
-their existing producers. The terminal card callback is consumed before work, displays
-noninteractive progress through delivery, and cleans it best-effort. Initiator, chat, control
-message, allowed screen, access and registration-neutral rules apply to all transitions.
+Statistics and bare `/stats` open the public category chooser. Selecting Anime, Manga or Ranobe
+opens its illustrated period screen. Both periods open a choice between short cards and the
+detailed report. Artwork stays visible without a caption on the individual and combined paths.
+The selected period and category are bound to the session screen and to its allowed callback. Back restores
+the immediate parent. For either period, the combined path offers one combined detailed report
+or independent short cards in Anime, Manga, Ranobe order. A notice names each unavailable
+category and delivery continues. Direct `/stats all` and former report callbacks retain their
+detailed-report producers.
+The detailed category views reuse the media sections and known/unknown kind partition of the
+combined reports. The terminal card callback is consumed before work, displays noninteractive
+progress through delivery and cleans it best-effort. Initiator, chat, control message, allowed
+screen, access and registration-neutral rules apply to all transitions.
 
-On a miss, one bounded worker reads `storage.read_stats_all_snapshot()`, converts it with
-`taste_card_data` and renders it. JSON access, parsing, conversion and Pillow run off the event loop.
+On an all-time cache miss, one bounded worker reads `storage.read_stats_all_snapshot()` once per request.
+All required cards are assembled against that revision and the same profile avatar. The worker
+reuses already prepared cards only when their revision matches its open file. JSON access,
+parsing, conversion with `taste_card_data` and Pillow rendering run off the event loop.
 The private reader cannot overwrite the shared statistics cache and receives one complete
 published file version via atomic replacement. The adapter distinguishes missing, invalid,
 confirmed empty and unresolved-kind data. Exact duplicate canonical IDs collapse. Conflicting
@@ -811,24 +819,36 @@ the revision of the open file, and completion rechecks the published revision an
 caching. A concurrent replacement can leave the in-flight request with its coherent captured
 list or same-profile image, but that result cannot populate the cache for the new source. An
 in-flight photo loses eligibility if its avatar identity is superseded. Errors and unavailable
-results never fill the cache. Generation is limited to one concurrent miss per event loop with
-no queue. A warm category can be sent while another miss renders. Cancellation drains the
-shielded worker before releasing the slot and sends no cancelled result.
+results never fill the cache. One request can generate cards per event loop at a time. A fully
+cached request can send while the worker is busy. Other requests receive a busy notice and
+can be retried. Cancellation drains the shielded worker before releasing the slot.
+
+Quarterly cards use the same per-category quarterly projection as the detailed report.
+Completions and drops count unique titles within each outcome, and additions to plans count
+events. The mean uses available effective personal scores for titles completed in that quarter,
+including score removals. Genre counts use completed titles with known genres, once per title
+per genre, and show incomplete coverage. A card requires at least one of the three outcomes
+or additions. Event-time and partially tracked quarters disclose the limits of available history.
+On demand, the current UTC calendar quarter is selected even while a backlog closes older
+quarters. The worker reads locally published title metadata and renders without the all-time
+cache. For automatic delivery, the closed quarter and metadata are shared with the detailed
+report. Its cards are drawn with the bundled logo and use the same bounded rendering worker.
+The caption identifies the category, period and project.
 
 The overview O includes every usable unique entry, including planned titles. R is the
 explicitly rated non-planned selection. P is the subset with a finite paired community rating.
 F is the completed/dropped selection regardless of rating. Rated drops are present in R and F,
-unrated drops only in F. Rewatched titles count once. A planned-only category has an overview
-of statuses, formats and known genres. This is a snapshot of current lists. Removed titles and reconstructed
-lifetime/annual history are outside the source.
+unrated drops only in F. C is the completed subset of O regardless of rating. Rewatched titles
+count once. A planned-only category has an overview of statuses and formats. The source is a
+snapshot of the current lists, excluding removed titles and reconstructed lifetime history.
 
 | Block | Current analytical contract |
 |---|---|
-| Overview | Headline counts and stacked statuses use O. Format shares are mutually exclusive within O. A single format uses a short statement. The five most frequent genres use O entries with usable genre labels as their denominator. Labels may overlap. Each title counts once per genre, and partial metadata coverage stays visible. |
+| Overview | Headline counts and stacked statuses use O. Format shares are mutually exclusive within O. Every non-empty distribution uses a doughnut, including a single format with one legend entry at 100%. The five most frequent genres use C entries with usable genre labels as their denominator. Labels may overlap. Each title counts once per genre, and coverage is shown against C when incomplete. |
 | Personal ratings | R supplies the 1–10 histogram and mean. |
 | Community differences | Owner minus paired saved community score. At most one >=+1.5 and one <=-1.5, strongest signed difference then numeric ID. One pair supports a fact. Five or more pairs support a neutral summary. The footer discloses partial P/R coverage. |
 | Preferences | R>=30, group>=8, >=10 other rated entries, usable axis labels on >=70% of R. Mean differs from R by >=0.75. Removing one best/worst group title from group and baseline must retain >=0.5 in that direction. At most one per side. Effect, size, genre/theme/format and normalized label break ties. The example is nearest the group mean, with a tie broken by ID. |
-| Diversity | R supplies release span, decades and other descriptive evidence on their own known subsets. One rare format/decade example may fit with R>=20, >=80% coverage and <=10% share, distinct from the dominant group. Frequency, format before decade and key/ID break ties. |
+| Diversity | R supplies release span, decades and other descriptive evidence on their own known subsets. A rare group requires R>=20, >=80% coverage of its field and <=10% share, distinct from the dominant group. Frequency, format before decade and key/ID break ties. A rare decade uses known-year ratings and marks its calendar position in their release span. A rare format uses all of R and a proportional bar. The example is labelled separately. |
 | Dropping | Dropped/F is factual from one outcome. Direction requires F>=30, group>=10, >=10 other outcomes, >=3 dropped members and >=70% label coverage. The group rate must be at least 15 percentage points above baseline. One strongest result, with ties by size/key. The actual dropped example is selected by ID. |
 
 Calculations use exact fractions and round only for presentation. Missing and empty legacy labels
@@ -839,8 +859,11 @@ Rated dropped examples retain their status.
 The renderer uses white panels on a cream background. A shared score scale uses a filled blue/red
 profile marker, an outlined Shikimori marker, a connecting line and a signed difference.
 Preference headings reflect a single axis when possible and identify both sides against the same
-profile mean. The directional dropping sample is explicitly labelled and measured with its own
-explanation, padding and example. Text wraps or ellipsizes using the actual font/stroke bounds.
+profile mean. The drop summary places the overall percentage and count side by side, with a
+point on the 0–100% axis at the exact fraction, rounded only to the nearest pixel. The next row leaves
+a gap below the measured scale labels. A supported group has its own readout and example. Summary figures and labels use two typographic baselines.
+Comparison scales are centered on the actual title block, including wrapped lines. Text wraps or
+ellipsizes using the actual font and stroke bounds.
 Footer notes retain sample, partial coverage, list/generation dates and metadata caveats.
 The printed project address and `Made by ShikiUpdatesBot` sit beside a bundled QR with four
 modules of quiet zone. The dark QR boundary aligns with the right edge of the panels.
@@ -848,9 +871,10 @@ The caption always links to the project and includes only actually drawn title e
 by canonical ID, with dropped status and a 950-visible-UTF-16 limit.
 
 Pillow measures the layout before allocating the 2× RGB buffer. If it exceeds 2400 px, the
-renderer drops the rare example, reduces wrapped comparison titles to one line, drops the
-dropping example, then drops the year panel, in that order. It keeps the count, rating
-and comparison scales and the attribution. Output is 1200 px wide, at most 2400 px high
+renderer removes the standalone release-years panel and moves the range into the rare-group
+panel when available. It then reduces wrapped comparison and rare example titles to one line
+and drops the rare and dropping examples as needed. It keeps the summary,
+rating and comparison scales, supported rare-group metrics and the attribution. Output is 1200 px wide, at most 2400 px high
 and 5 MiB. The largest 2× RGB pixel buffer is about 33 MiB. Font, downsampling, JPEG and up to
 three retained ready JPEGs need additional memory. Noto Sans CJK JP Regular, logo, QR and
 license notices resolve through `RESOURCE_ROOT` in source/Docker/one-file Windows. The offline
@@ -867,9 +891,10 @@ Bytes are process-local and equal normalized images retain the same cache versio
 uses the packaged transparent logo over the white tile. Shutdown cancels the optional task.
 Opening a card uses only the published local list and process memory.
 
-Delivery uses fresh photo upload objects over fixed bytes/caption with `AT_LEAST_ONCE`.
-Static failure notices use `SAFE_ONLY`. Aggregate uncertainty never authorizes another-format
-resend. There is no durable card queue or restart acknowledgement. Offline JPEG/QR inspection
+Delivery sends each category in order using fresh photo upload objects over fixed bytes and
+caption with `AT_LEAST_ONCE`. Category notices use `SAFE_ONLY`. An unavailable card or a
+delivery failure leaves the following categories eligible. Aggregate uncertainty never authorizes
+another-format resend. There is no durable card queue or restart acknowledgement. Offline JPEG/QR inspection
 does not replace actual Telegram receipt/forwarding acceptance.
 
 Tests cover [analytics](tests/test_taste_card.py), [adapter](tests/test_taste_card_data.py),
@@ -904,18 +929,29 @@ Journal notifications use one attempt per durable outbox publication; other call
 | Version 1 | `version`, UUID-hex `plan_id`, SHA-256 `plan_hash`, periods, exact HTML `report_messages`, zero-based next unacknowledged `next_unit`; never rerendered or converted. |
 | Version 2 | Same identity/period/progress fields, with `report_units`: exact transport payload and preview policy, plus per-fragment rendered HTML fallback for Rich. One logical unit may yield several transport units. |
 | Version 3 | Version-2 units plus hash-bound `event_time_revisions`, the exact source-quarter revisions acknowledged at report completion. Existing v1/v2 plans are never converted. |
+| Version 4 | Version-2 detail units followed by one to three frozen photos, in Anime, Manga, Ranobe order when available. JPEG bytes and plain-text captions are hash-bound. The revision field holds the same capture as v3, or null for a legacy quarter without event-time state. |
 
-`report_plan` defines exact HTML/Rich unit fields. Local asset references freeze identifier/hash rather than filesystem objects. Hash covers immutable fields including identity, periods and content using sorted compact ASCII JSON; `plan_hash`, mutable progress and the optional mutable `delivery_uncertain` flag are excluded. Existing v1/v2/v3 plans without the flag retain their original hash/schema/content. A present flag must be an exact boolean and cannot be true on a completed plan. It detects inconsistency, not authenticity.
+`report_plan` defines exact HTML, Rich and photo unit fields. Local asset references freeze identifier/hash rather than filesystem objects. Hash covers immutable fields including identity, periods and content using sorted compact ASCII JSON; `plan_hash`, mutable progress and the optional mutable `delivery_uncertain` flag are excluded. Existing v1/v2/v3 plans without the flag retain their original hash/schema/content. A present flag must be an exact boolean and cannot be true on a completed plan. It detects inconsistency, not authenticity.
 
-One `storage.validate_pending_quarter_delivery` validates runtime/imported schemas. Periods are positive four-digit `YYYY-Q1` through `YYYY-Q4`, with old < new and new == current period; strict current loading/import checks the period even without pending. Skipped calendar quarters remain supported. Progress is an exact integer, excluding booleans/fractions, within its frozen sequence; empty sequences are valid. HTML/fallback strings are nonblank UTF-8-encodable; Rich passes the same schema/limits as fresh output. Partial pending cannot claim the new period fully sent. Unknown versions or invalid fields/content/progress/lineage preserve state, stop delivery and emit a debounced static owner notice; logs contain reason/type only. Recovery never rebuilds, filters, clears or declares malformed content successful.
+The JPEGs are prepared before publication and remain optional until the plan is published.
+Local card errors omit the affected photo. Each photo is bounded to 256 KiB before Base64,
+and each caption is limited to 950 visible UTF-16 units. Restore validates dimensions and
+fully decodes each JPEG before taking the state lock. Runtime reads and acknowledgements check
+the bounded JPEG envelope, dimensions and plan hash. The current-state size check includes
+the complete plan and the existing acknowledgement reserve within the 8 MiB limit. If needed,
+trailing photos are omitted to fit the plan. Earlier pending plans are delivered with their
+original units and progress. Code without schema v4 support requires a compatible pre-update
+recovery set for downgrade.
+
+One `storage.validate_pending_quarter_delivery` validates runtime/imported schemas. Periods are positive four-digit `YYYY-Q1` through `YYYY-Q4`, with old < new and new == current period; strict current loading/import checks the period even without pending. Skipped calendar quarters remain supported. Progress is an exact integer, excluding booleans/fractions, within its frozen sequence. Empty sequences remain valid in earlier schemas. HTML/fallback strings are nonblank UTF-8-encodable; Rich passes the same schema/limits as fresh output. Partial pending cannot claim the new period fully sent. Unknown versions or invalid fields/content/progress/lineage preserve state, stop delivery and emit a debounced static owner notice; logs contain reason/type only. Recovery never rebuilds, filters, clears or declares malformed content successful.
 
 Strict current load/save raises `QuarterDeliveryStateError` on missing/unreadable state or failed publication, without recreating/resetting it or logging report content. Startup, history cycles and current-quarter reports use strict reads, including pending validation; only an actual `FileNotFoundError` with no existing journal permits first-run initialization under the state lock with strict publication. The legacy non-strict API retains reset/best-effort semantics. A typed failure emits the debounced safe owner diagnostic and leaves recovery available; a handled failed cycle still signals liveness. History publishes its delta with its journal projection checkpoint before atomic outbox enqueue/processed publication; `seen_ids` no longer acknowledges processing. Rotation/rendering and legacy migration must publish successfully before Telegram. Migration preserves exact periods/messages; `report_sent=False` maps to zero, `True` to full count and backup-only continuation. Failed migration leaves recoverable legacy state and sends neither report nor backup.
 
-Before each unit/retry, reload under the state transaction and verify authoritative plan/period/progress/generation. Before dispatch, atomically publish `delivery_uncertain=true` for the current unacknowledged unit without changing content/index/revisions; failed publication sends nothing. Restart/cancellation/failed acknowledgement conservatively retain this evidence, including a crash after marking but before the actual call. A proven rejection/non-dispatch clears only the marker introduced by this invocation when none of its attempts could have delivered; an inherited marker survives later refusal/local asset failure. Confirmed success clears the flag together with the progress delta. Capacity checks reserve both marker and final acknowledgement growth. After Telegram success, reload and validate again, then publish only the progress delta into fresh state so concurrent quarter events survive. Changed progress, replaced plan or restore generation stops acknowledgement. Exact unsupported-method/local asset failures publish a new v2/v3 identity/hash before HTML sending: the acknowledged prefix remains, and current/remaining Rich units become frozen fallback continuations. Ambiguous failure preserves Rich plan/index and its uncertainty flag. Inherited/current uncertainty prohibits downgrade even after a later exact Not Found; only confirmed original-format success resolves that unit. Rendering, Telegram delivery and pacing are outside the state lock; bounded validation of published state belongs to its read/acknowledgement transaction. The automatic-delivery lock serializes attempts.
+Before each unit/retry, reload under the state transaction and verify authoritative plan/period/progress/generation. Before dispatch, atomically publish `delivery_uncertain=true` for the current unacknowledged unit without changing content/index/revisions; failed publication sends nothing. Restart/cancellation/failed acknowledgement conservatively retain this evidence, including a crash after marking but before the actual call. A proven rejection/non-dispatch clears only the marker introduced by this invocation when none of its attempts could have delivered; an inherited marker survives later refusal/local asset failure. Confirmed success clears the flag together with the progress delta. Capacity checks reserve both marker and final acknowledgement growth. After Telegram success, reload and validate again, then publish only the progress delta into fresh state so concurrent quarter events survive. Changed progress, replaced plan or restore generation stops acknowledgement. Exact unsupported-method/local asset failures publish a new plan identity and hash before HTML sending. The acknowledged prefix and frozen photos remain, and current or remaining Rich units become frozen HTML continuations. Ambiguous failure preserves Rich plan/index and its uncertainty flag. Inherited/current uncertainty prohibits downgrade even after a later exact Not Found; only confirmed original-format success resolves that unit. Rendering, Telegram delivery and pacing are outside the state lock; bounded validation of published state belongs to its read/acknowledgement transaction. The automatic-delivery lock serializes attempts.
 
 Restart resumes unchanged frozen content/index. Every successful restore invalidates an in-flight attempt, including identical/unrelated imports; the next attempt uses restored authority. An older restored snapshot deliberately rolls acknowledgements back and may replay messages. Telegram success immediately before interruption/failed acknowledgement may duplicate the unacknowledged unit; never skip it. This is at-least-once, without an exactly-once or power-loss cross-system guarantee.
 
-Only durable completion publishes `last_report_sent=new_period` with the final index. Empty/already-complete plans save that compatibility marker and proceed to backup without report messages. Report failure prevents quarterly backup; successful report leaves pending intact so failed backup never resends acknowledged units. Confirmed backup rechecks plan/progress/generation and subscriber state before updating the automatic timestamp and clearing pending. Those are two file replacements: a failure between them may repeat backup, never erase report acknowledgements. An older pending obligation takes precedence over another calendar rotation.
+Only durable completion publishes `last_report_sent=new_period` with the final index, after every photo in a v4 plan has been acknowledged. Empty/already-complete plans save that compatibility marker and proceed to backup without report messages. Report failure prevents quarterly backup; successful report leaves pending intact so failed backup never resends acknowledged units. Confirmed backup rechecks plan/progress/generation and subscriber state before updating the automatic timestamp and clearing pending. Those are two file replacements: a failure between them may repeat backup, never erase report acknowledgements. An older pending obligation takes precedence over another calendar rotation.
 
 Evidence: [plan/strict-state tests](tests/test_storage.py), [quarter recovery tests](tests/test_handlers_polling.py), [plan import tests](tests/test_backup.py).
 

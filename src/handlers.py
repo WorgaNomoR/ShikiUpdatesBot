@@ -300,11 +300,17 @@ from storage import (
     save_subscriber_state,
     save_subscribers,
     set_user_alerts_enabled,
+    stats_current_json,
     subscriber_state_json,
     validate_pending_quarter_delivery,
     validate_telegram_user_id,
 )
-from taste_card_delivery import deliver_taste_card
+from taste_card_delivery import (
+    deliver_current_quarter_cards,
+    deliver_taste_card,
+    deliver_taste_cards,
+    freeze_quarter_card_units,
+)
 from telegram_delivery import (
     RetryPolicy,
     send_with_retry,
@@ -574,7 +580,7 @@ async def _resume_pending_quarter(bot: Bot) -> dict:
         generation = restorable_restore_generation()
         migrated = migrate_quarter_delivery(pending)
         units_key = (
-            "report_units" if migrated.get("version") in {2, 3} else "report_messages"
+            "report_units" if migrated.get("version") in {2, 3, 4} else "report_messages"
         )
         total_units = len(migrated[units_key])
         complete = migrated["next_unit"] == total_units
@@ -624,7 +630,7 @@ async def _resume_pending_quarter(bot: Bot) -> dict:
 
     delivery = (
         deliver_frozen_report
-        if pending.get("version") in {2, 3}
+        if pending.get("version") in {2, 3, 4}
         else deliver_rendered_report
     )
     result = await delivery(
@@ -653,7 +659,7 @@ async def _resume_pending_quarter(bot: Bot) -> dict:
                 save_stats_current(current, strict=True)
                 pending = rejected
         safe_rich_fallback = not uncertain and result.safe_to_fallback
-        if pending.get("version") in {2, 3} and safe_rich_fallback:
+        if pending.get("version") in {2, 3, 4} and safe_rich_fallback:
             log.warning(
                 "rotate_quarter: rich transport заменён frozen HTML (%s)",
                 type(result.error).__name__,
@@ -792,9 +798,11 @@ async def _rotate_quarter_if_needed(bot: Bot, cur: dict, stats_all: dict, resync
             # уже после освобождения restorable-state lock.
             prev_period = previous_quarter(old_period)
             prev_quarter = _load_prev_quarter_summary(prev_period) if prev_period else None
+            report_ready = True
             try:
                 report = build_quarterly_report_messages(cur, stats_all, prev_quarter)
             except Exception as e:
+                report_ready = False
                 log.error("rotate_quarter: build_quarterly_report_messages упал: %s", e)
                 report = plain_report(
                     f"⚠️ Отчёт за {quarter_label(old_period)} "
@@ -805,6 +813,7 @@ async def _rotate_quarter_if_needed(bot: Bot, cur: dict, stats_all: dict, resync
         try:
             report_units = freeze_report(report)
         except Exception as e:
+            report_ready = False
             log.error("rotate_quarter: report renderer упал: %s", e)
             try:
                 report_units = freeze_report(plain_report(
@@ -814,6 +823,13 @@ async def _rotate_quarter_if_needed(bot: Bot, cur: dict, stats_all: dict, resync
             except Exception:
                 log.error("rotate_quarter: fallback renderer тоже недоступен.")
                 raise QuarterDeliveryStateError("frozen_plan_unavailable") from None
+
+        card_units = ()
+        if report_ready and report_units:
+            try:
+                card_units = await freeze_quarter_card_units(expected_cur, stats_all)
+            except Exception as error:
+                log.warning("rotate_quarter: не удалось подготовить карточки (%s).", type(error).__name__)
 
         async with restorable_state_transaction():
             cur = load_stats_current(strict=True)
@@ -849,14 +865,27 @@ async def _rotate_quarter_if_needed(bot: Bot, cur: dict, stats_all: dict, resync
             fresh = _empty_stats_current(new_period)
             if PROJECTION_KEY in cur:
                 fresh[PROJECTION_KEY] = deepcopy(cur[PROJECTION_KEY])
-            fresh[_PENDING_QUARTER_DELIVERY] = new_quarter_delivery_plan(
-                old_period,
-                new_period,
-                report_units,
-                event_time_revisions=report_revisions(cur) if EVENT_TIME_KEY in cur else None,
-            )
-            if EVENT_TIME_KEY in cur:
-                rotate_event_time(cur, fresh, fresh[_PENDING_QUARTER_DELIVERY])
+            revisions = report_revisions(cur) if EVENT_TIME_KEY in cur else None
+            while True:
+                pending = new_quarter_delivery_plan(
+                    old_period, new_period, report_units,
+                    event_time_revisions=revisions, photos=card_units,
+                )
+                fresh[_PENDING_QUARTER_DELIVERY] = pending
+                if revisions is not None:
+                    rotate_event_time(cur, fresh, pending)
+                if not card_units:
+                    break
+                try:
+                    stats_current_json(fresh)
+                except QuarterDeliveryStateError as error:
+                    if str(error) != "current_capacity":
+                        raise
+                    # JPEG не должен занимать резерв подробного отчёта.
+                    card_units = card_units[:-1]
+                    log.warning("rotate_quarter: карточка не поместилась в предел размера плана.")
+                else:
+                    break
             save_stats_current(fresh, strict=True)
         break
 
@@ -875,17 +904,17 @@ async def _rotate_quarter_if_needed(bot: Bot, cur: dict, stats_all: dict, resync
 #  (горизонтальная группа), с разным — в разные ряды (вертикаль).
 # ═══════════════════════════════════════════════════════════════
 
-async def _stats_report_current() -> Report:
+async def _stats_report_current(category: str | None = None) -> Report:
     """Отчёт за текущий квартал."""
     stats_all = load_stats_all()
     cur = await _load_stats_current_transactional()
-    return build_current_stats_messages(cur, stats_all)
+    return build_current_stats_messages(cur, stats_all, category=category)
 
 
-async def _stats_report_all() -> Report:
+async def _stats_report_all(category: str | None = None) -> Report:
     """Отчёт за всё время."""
     stats_all = load_stats_all()
-    return build_stats_all_messages(stats_all)
+    return build_stats_all_messages(stats_all, category=category)
 
 
 async def _stats_report_favourites() -> Report:
@@ -1404,7 +1433,7 @@ async def _lists_deliver(
 
 
 async def _taste_deliver(
-    callback: CallbackQuery, state: FSMContext, category: str,
+    callback: CallbackQuery, state: FSMContext, category: str, *, current: bool = False,
 ) -> None:
     """Завершить выбор до чтения списка и удерживать прогресс до отправки."""
     await state.clear()
@@ -1413,11 +1442,27 @@ async def _taste_deliver(
     except Exception as error:
         log.debug("Карточка статистики: подтверждение кнопки недоступно (%s).", type(error).__name__)
     await _cleanup_inline_command(callback.message)
+    combined = category == "combined"
+    noun = "карточки" if combined else "карточку"
     progress = await _lists_show_progress(
-        callback.message, text="⏳ Формирую и отправляю карточку статистики…",
+        callback.message, text=f"⏳ Формирую и отправляю {noun} статистики…",
     )
+    bot, chat_id = callback.message.bot, callback.message.chat.id
     try:
-        await deliver_taste_card(callback.message.bot, callback.message.chat.id, category)
+        if current:
+            try:
+                cur = await _load_stats_current_transactional()
+            except QuarterDeliveryStateError as error:
+                await _quarter_state_diagnostic(bot, error)
+                if callback.from_user.id != OWNER_ID:
+                    await bot.send_message(chat_id, "⚠️ Статистика за текущий квартал временно недоступна.")
+                return
+            categories = tuple(main_menu.LIST_MEDIA) if combined else (category,)
+            await deliver_current_quarter_cards(bot, chat_id, cur, categories)
+        elif combined:
+            await deliver_taste_cards(bot, chat_id, tuple(main_menu.LIST_MEDIA))
+        else:
+            await deliver_taste_card(bot, chat_id, category)
     finally:
         await _lists_cleanup_progress(
             callback.message, progress, finished_text="Обработка запроса завершена.",
@@ -5026,48 +5071,45 @@ async def main_menu_cb(callback: CallbackQuery, state: FSMContext) -> None:
         if action == "menu:home":
             await _show_main_home(callback, state)
             return
-        if action == "menu:stats:current":
-            await _deliver_main_report(
-                callback,
-                state,
-                _stats_report_current,
-                label="stats-current",
-            )
-            return
-        if action == "menu:stats:all":
-            await _edit_main_menu(
-                callback, state, main_menu.stats_all_view(), screen="stats:all",
-            )
-            return
+        for category in (*main_menu.LIST_MEDIA, "combined"):
+            if action == f"menu:stats:{category}":
+                await _edit_main_menu(
+                    callback, state, main_menu.stats_period_view(category),
+                    screen=f"stats:{category}",
+                )
+                return
 
-    if screen == "stats:all":
-        if action == "menu:stats":
-            await _edit_main_menu(callback, state, main_menu.stats_view(), screen="stats")
-            return
-        if action == "menu:stats:detail":
-            await _deliver_main_report(
-                callback,
-                state,
-                _stats_report_all,
-                label="stats-all",
-            )
-            return
-        if action == "menu:stats:short":
-            await _edit_main_menu(
-                callback, state, main_menu.taste_view(), screen="stats:short",
-            )
-            return
-
-    if screen == "stats:short":
-        if action == "menu:stats:all":
-            await _edit_main_menu(
-                callback, state, main_menu.stats_all_view(), screen="stats:all",
-            )
-            return
-        choices = {f"menu:stats:short:{key}": key for key in main_menu.LIST_MEDIA}
-        if action in choices:
-            await _taste_deliver(callback, state, choices[action])
-            return
+    if isinstance(screen, str) and screen.startswith("stats:"):
+        category, _, period = screen.removeprefix("stats:").partition(":")
+        route = f"menu:stats:{category}"
+        valid_category = category in main_menu.LIST_MEDIA or category == "combined"
+        selected = None if category == "combined" else category
+        if not period and valid_category:
+            if action == "menu:stats":
+                await _edit_main_menu(callback, state, main_menu.stats_view(), screen="stats")
+                return
+            if action in (f"{route}:current", f"{route}:all"):
+                selected_period = action.rsplit(":", 1)[1]
+                await _edit_main_menu(
+                    callback, state, main_menu.stats_format_view(category, selected_period),
+                    screen=f"stats:{category}:{selected_period}",
+                )
+                return
+        if period in ("current", "all") and valid_category:
+            current = period == "current"
+            format_route = f"{route}:current" if current else route
+            if action == route:
+                await _edit_main_menu(
+                    callback, state, main_menu.stats_period_view(category), screen=f"stats:{category}",
+                )
+                return
+            if action == f"{format_route}:detail":
+                builder = _stats_report_current if current else _stats_report_all
+                await _deliver_main_report(callback, state, lambda: builder(selected), label=f"stats-{period}")
+                return
+            if action == f"{format_route}:short":
+                await _taste_deliver(callback, state, category, current=current)
+                return
 
     if screen == "lists":
         if action == "menu:home":

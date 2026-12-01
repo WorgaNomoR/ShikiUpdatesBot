@@ -35,27 +35,38 @@ def _card(titles):
 def test_overview_genres_histogram_and_outcomes_use_independent_selections():
     card = _card([
         replace(_title(1, 10, status="planned", kind="ova", community=Fraction(2)),
-                genres=("Драма", "драма", "Приключения")),
-        _title(2, 1, "Приключения", status="watching", community=Fraction(10)),
-        _title(3, 10, "Драма", status="dropped"),
+                genres=("Комедия", "Приключения")),
+        _title(2, 1, "Комедия", status="watching", community=Fraction(10)),
+        _title(3, 10, "Комедия", status="dropped"),
         _title(4, None, "", status="dropped"),
         _title(5, 6, "", kind="movie"),
+        replace(_title(6, None), genres=("Драма", "драма", "Приключения")),
+        _title(7, None, "Драма"),
     ])
-    assert card.available and card.overview.statuses == (1, 1, 0, 1, 0, 2)
-    assert card.overview.formats == (("Сериалы", 3), ("OVA", 1), ("Фильмы", 1))
-    assert card.overview.known_genres == 3
-    assert card.overview.genres == (("Драма", 2), ("Приключения", 2))
+    assert card.available and card.overview.statuses == (3, 1, 0, 1, 0, 2)
+    assert card.overview.formats == (("Сериалы", 5), ("OVA", 1), ("Фильмы", 1))
+    assert card.overview.known_genres == 2
+    assert card.overview.genres == (("Драма", 2), ("Приключения", 1))
     assert card.histogram == (1, 0, 0, 0, 0, 1, 0, 0, 0, 1)
     assert card.rated == 3 and card.preferences.baseline == Fraction(17, 3)
     assert card.paired == 1 and card.below.title.id == 2 and card.above is None
-    assert card.dropping.rate == Fraction(2, 3)
+    assert card.dropping.rate == Fraction(2, 5)
 
 
 def test_overview_genre_rows_stop_at_five_without_changing_denominator():
-    card = _card(_title(index, genre=f"Жанр {index}", status="planned") for index in range(1, 8))
-    assert card.available and card.rated == 0 and card.dropping.rate is None
+    card = _card(_title(index, None, f"Жанр {index}") for index in range(1, 8))
+    assert card.available and card.rated == 0
     assert card.overview.known_genres == 7
     assert card.overview.genres == tuple((f"Жанр {index}", 1) for index in range(1, 6))
+
+
+def test_no_completed_titles_keep_format_distribution_without_genres():
+    card = _card(_title(index, status=status) for index, status in enumerate(
+        ("planned", "watching", "dropped", "rewatching", "on_hold"),
+    ))
+    assert card.overview.genres == ()
+    assert card.overview.known_genres == 0
+    assert card.overview.formats == (("Сериалы", 5),)
 
 
 def test_paired_comparisons_include_rated_dropped_and_have_stable_ties():
@@ -172,8 +183,19 @@ def test_diversity_rare_format_and_deterministic_example():
     titles = [_title(index, kind="ova" if index in {29, 30} else "tv", year=2000 + index % 20)
               for index in range(1, 31)]
     diversity = _card(reversed(titles)).diversity
-    assert diversity.rare.id == 29 and diversity.rare_label == "OVA"
+    rare = diversity.rare
+    assert (rare.label, rare.decade, rare.count, rare.total, rare.example.id) == ("OVA", None, 2, 30, 29)
     assert diversity.genre == ("Драма", 30)
+
+
+def test_rare_decade_uses_known_rated_years_and_keeps_selection_threshold():
+    years = [1978] + [1994] + [2020] * 22 + [None] * 6
+    titles = [_title(index, year=year) for index, year in enumerate(years, 1)]
+    titles.append(_title(31, status="planned", year=1980))
+    rare = _card(titles).diversity.rare
+    assert (rare.label, rare.decade, rare.count, rare.total, rare.example.id) == ("1970-е", 1970, 1, 24, 1)
+    titles[0] = replace(titles[0], year=None)
+    assert _card(titles).diversity.rare is None
 
 
 def test_sparse_tags_do_not_make_a_rare_known_genre_characteristic():

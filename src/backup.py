@@ -702,8 +702,8 @@ def _valid_import_payload(name: str, obj) -> bool:
         if isinstance(obj, dict):
             if "period" in obj:
                 validate_quarter_period(obj["period"])
-            # Повреждённый pending отменяет весь импорт до публикации файлов.
-            validate_pending_quarter_delivery(obj)
+            # Ошибка декодирования JPEG отменяет импорт до блокировки и записи.
+            validate_pending_quarter_delivery(obj, decode_photos=True)
             if PROJECTION_KEY in obj:
                 validate_projection(obj[PROJECTION_KEY])
             validate_event_time(obj)
