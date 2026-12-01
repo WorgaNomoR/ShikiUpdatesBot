@@ -4,16 +4,23 @@ import asyncio
 import json
 import os
 import threading
+from base64 import b64encode
 from copy import deepcopy
+from io import BytesIO
 from uuid import uuid4
 
 import pytest
+from PIL import Image
 
 import storage
 from report_asset_ids import (
     REPORT_ACHIEVEMENTS_MEDIA,
     REPORT_POSTER_PLACEHOLDER_MEDIA,
     REPORT_POSTER_PLACEHOLDER_V1_MEDIA,
+)
+from report_plan import (
+    QUARTER_PHOTO_MAX_BYTES,
+    photo_transport_unit,
 )
 from storage import (
     BlockedUsersMutationError,
@@ -1824,6 +1831,39 @@ def test_v3_revision_map_is_hash_bound_and_survives_downgrade():
     plan["event_time_revisions"]["2026-Q1"] = 4
     with pytest.raises(storage.QuarterDeliveryStateError, match="plan_integrity"):
         storage.validate_pending_quarter_delivery({"period": "2026-Q2", "pending_quarter_delivery": plan})
+
+
+
+@pytest.mark.parametrize("corruption", ["order", "count", "caption", "base64", "size", "header", "old_schema"])
+def test_quarter_photo_plan_rejects_rehashed_invalid_suffix(corruption):
+    with BytesIO() as output:
+        Image.new("RGB", (4, 4), "white").save(output, format="JPEG")
+        image = output.getvalue()
+    detail = _rich_frozen_unit("first")
+    photo = photo_transport_unit(image, "Аниме · январь — март 2026")
+    plan = storage.new_quarter_delivery_plan("2026-Q1", "2026-Q2", [detail], photos=(photo,))
+    cur = {"period": "2026-Q2", "pending_quarter_delivery": plan}
+    assert plan["version"] == 4 and storage.validate_pending_quarter_delivery(cur) == plan
+
+    frozen_photo = plan["report_units"][-1]
+    if corruption == "order":
+        plan["report_units"].reverse()
+    elif corruption == "count":
+        plan["report_units"].extend([photo] * 3)
+    elif corruption == "caption":
+        frozen_photo["caption"] = "🌸" * 476
+    elif corruption == "base64":
+        frozen_photo["content"] = "invalid!"
+    elif corruption == "size":
+        frozen_photo["content"] = b64encode(image + b"x" * QUARTER_PHOTO_MAX_BYTES).decode()
+    elif corruption == "header":
+        frozen_photo["content"] = b64encode(bytes.fromhex("ffd8ff00ffd9")).decode()
+    else:
+        plan["version"] = 2
+        plan.pop("event_time_revisions")
+    plan["plan_hash"] = storage._quarter_plan_hash(plan)
+    with pytest.raises(storage.QuarterDeliveryStateError, match="report_units"):
+        storage.validate_pending_quarter_delivery(cur)
 
 
 def test_current_capacity_reserves_actual_final_acknowledgement(backup_env, monkeypatch):

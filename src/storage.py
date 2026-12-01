@@ -1620,22 +1620,23 @@ def new_quarter_delivery_plan(
     units: list[dict],
     *,
     event_time_revisions: dict[str, int] | None = None,
+    photos: tuple[dict, ...] = (),
 ) -> dict:
-    """Заморозить v2 transport/content или v3 с ревизиями корректировок."""
+    """Заморозить отчёт и при наличии добавить JPEG квартальных карточек."""
     try:
         validate_frozen_report_units(units, durable=True)
     except FrozenReportPlanError:
         raise QuarterDeliveryStateError("report_units") from None
     pending = {
-        "version": 2 if event_time_revisions is None else 3,
+        "version": 4 if photos else 2 if event_time_revisions is None else 3,
         "plan_id": uuid.uuid4().hex,
         "old_period": old_period,
         "new_period": new_period,
-        "report_units": json.loads(json.dumps(units, ensure_ascii=False)),
+        "report_units": json.loads(json.dumps([*units, *photos], ensure_ascii=False)),
         "next_unit": 0,
     }
-    if event_time_revisions is not None:
-        pending["event_time_revisions"] = dict(event_time_revisions)
+    if event_time_revisions is not None or photos:
+        pending["event_time_revisions"] = None if event_time_revisions is None else dict(event_time_revisions)
     pending["plan_hash"] = _quarter_plan_hash(pending)
     validate_pending_quarter_delivery({
         "period": new_period,
@@ -1648,7 +1649,7 @@ def downgrade_quarter_delivery(pending: dict, start_unit: int) -> dict:
     """После точного unsupported-ответа заморозить remaining HTML plan."""
     if pending.get("delivery_uncertain"):
         raise QuarterDeliveryStateError("uncertain_downgrade")
-    if pending.get("version") not in {2, 3}:
+    if pending.get("version") not in {2, 3, 4}:
         raise QuarterDeliveryStateError("unsupported_downgrade")
     try:
         units = downgrade_rich_units(pending["report_units"], start_unit)
@@ -1664,8 +1665,9 @@ def downgrade_quarter_delivery(pending: dict, start_unit: int) -> dict:
         "report_units": units,
         "next_unit": start_unit,
     }
-    if pending["version"] == 3:
-        downgraded["event_time_revisions"] = dict(pending["event_time_revisions"])
+    if "event_time_revisions" in pending:
+        revisions = pending["event_time_revisions"]
+        downgraded["event_time_revisions"] = None if revisions is None else dict(revisions)
     downgraded["plan_hash"] = _quarter_plan_hash(downgraded)
     validate_pending_quarter_delivery({
         "period": downgraded["new_period"],
@@ -1684,7 +1686,7 @@ def validate_quarter_period(period: object) -> None:
         raise QuarterDeliveryStateError("period_format")
 
 
-def validate_pending_quarter_delivery(cur: dict) -> dict | None:
+def validate_pending_quarter_delivery(cur: dict, *, decode_photos: bool = False) -> dict | None:
     """Единый строгий контракт legacy/current pending для runtime и импорта.
 
     Ошибки содержат только фиксированную причину, никогда значения отчёта.
@@ -1712,14 +1714,16 @@ def validate_pending_quarter_delivery(cur: dict) -> dict | None:
     legacy = "version" not in pending
     if not legacy and (
         type(pending.get("version")) is not int
-        or pending["version"] not in {1, 2, 3}
+        or pending["version"] not in {1, 2, 3, 4}
     ):
         raise QuarterDeliveryStateError("unsupported_version")
     expected_keys = (
         legacy_keys
         if legacy
-        else version1_keys if pending["version"] == 1 else version2_keys | ({"event_time_revisions"} if pending["version"] == 3 else set())
+        else version1_keys if pending["version"] == 1 else version2_keys
     )
+    if not legacy and pending["version"] in {3, 4}:
+        expected_keys = expected_keys | {"event_time_revisions"}
     if not legacy and "delivery_uncertain" in pending:
         expected_keys = expected_keys | {"delivery_uncertain"}
         if type(pending["delivery_uncertain"]) is not bool:
@@ -1731,8 +1735,8 @@ def validate_pending_quarter_delivery(cur: dict) -> dict | None:
     validate_quarter_period(new)
     if old >= new or new != cur.get("period"):
         raise QuarterDeliveryStateError("period_lineage")
-    if pending.get("version") == 3:
-        revisions = pending["event_time_revisions"]
+    revisions = pending.get("event_time_revisions")
+    if pending.get("version") == 3 or revisions is not None:
         if not isinstance(revisions, dict) or old not in revisions:
             raise QuarterDeliveryStateError("correction_revisions")
         for period, revision in revisions.items():
@@ -1754,8 +1758,13 @@ def validate_pending_quarter_delivery(cur: dict) -> dict | None:
             raise QuarterDeliveryStateError("report_encoding") from None
         total_units = len(messages)
     else:
+        photos_allowed = pending["version"] == 4
         try:
-            validate_frozen_report_units(units, durable=True)
+            validate_frozen_report_units(
+                units, durable=True, allow_photos=photos_allowed, decode_photos=decode_photos,
+            )
+            if photos_allowed and (not units or units[0]["transport"] == "photo" or units[-1]["transport"] != "photo"):
+                raise FrozenReportPlanError("photo_suffix")
         except FrozenReportPlanError:
             raise QuarterDeliveryStateError("report_units") from None
         total_units = len(units)

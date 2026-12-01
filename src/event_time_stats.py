@@ -249,8 +249,12 @@ def validate_event_time(cur: dict, journal: dict | None = None) -> None:
     """Один структурный и recovery-контракт для диска, публикации и импорта."""
     state = cur.get(EVENT_TIME_KEY)
     pending = cur.get("pending_quarter_delivery")
+    has_revisions = isinstance(pending, dict) and (
+        pending.get("version") == 3
+        or pending.get("version") == 4 and pending.get("event_time_revisions") is not None
+    )
     if state is None and EVENT_TIME_KEY not in cur:
-        if isinstance(pending, dict) and pending.get("version") == 3:
+        if has_revisions:
             raise EventTimeStateError("event_time_missing")
         return
     projection = cur.get("event_projection")
@@ -377,7 +381,7 @@ def validate_event_time(cur: dict, journal: dict | None = None) -> None:
                 and state["periods"][period]["announced_revision"] < revision
             ):
                 raise EventTimeStateError("event_time_unacknowledged_completion")
-    elif isinstance(pending, dict) and pending.get("version") == 3:
+    elif has_revisions:
         raise EventTimeStateError("event_time_ack_missing")
     if journal is not None:
         applied = projection["applied_seq"]

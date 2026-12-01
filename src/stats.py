@@ -21,6 +21,7 @@ from datetime import (
     timedelta,
     timezone,
 )
+from fractions import Fraction
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -84,6 +85,10 @@ from storage import (
     load_stats_current,
     restorable_restore_generation,
     save_stats_all,
+)
+from taste_card import (
+    QuarterCard,
+    rank_completed_genres,
 )
 from utils import (
     _is_partial_quarter,
@@ -1867,47 +1872,60 @@ def _manga_quarter_units(report: dict) -> list[Unit]:
     ]
 
 
-def build_stats_all_messages(stats: dict) -> Report:
-    """Аниме и три категории чтения; агрегаты чтения вычисляем только в памяти."""
+def build_stats_all_messages(stats: dict, *, category: str | None = None) -> Report:
+    """Общий отчёт или самостоятельный отчёт одной категории."""
+    updated = _parse_iso_utc(stats.get("updated_at"))
+    title_items = [heading("📊 ", Bold("СТАТИСТИКА ЗА ВСЁ ВРЕМЯ"), level=1)]
+    if updated is not None:
+        title_items.append(line(Italic(f"актуально на {updated:%d.%m.%Y}")))
+    header = section(*title_items)
+
+    if category in ("manga", "ranobe"):
+        titles, unreadable = _report_media_mapping(stats, "manga", "titles")
+        subset = partition_manga_titles(titles)[category]
+        reading = _reading_all_unit(category, subset, titles, unreadable_collection=unreadable)
+        if not subset and not unreadable:
+            empty = section(line(Italic("В этой категории пока нет тайтлов.")))
+            reading = Unit((*reading.sections, empty))
+        return Report((Unit((header, *reading.sections)),))
+
     a_agg, unreadable_anime = _report_anime_aggregates(stats)
     anime_titles, _ = _report_media_mapping(stats, "anime", "titles")
+    anime_insights = _all_time_insights_section(anime_titles, "anime")
+    if category == "anime":
+        anime = _anime_all_unit(a_agg, unreadable_anime, anime_insights, header)
+        return Report((anime,))
+
     manga_titles, unreadable_collection = _report_media_mapping(stats, "manga", "titles")
     manga_subsets = partition_manga_titles(manga_titles)
-    manga_aggregates = {
-        category: recompute_aggregates("manga", titles)
-        for category, titles in manga_subsets.items()
-    }
-    # Только presentation-счётчик: повреждённым записям нельзя приписывать статус.
-    manga_aggregates["unknown"]["unreadable_titles"] = sum(
-        not isinstance(record, dict) for record in manga_titles.values()
-    )
-    manga_aggregates["unknown"]["unreadable_collection"] = unreadable_collection
-    anime_insights = _all_time_insights_section(anime_titles, "anime")
-
-    updated = _parse_iso_utc(stats.get("updated_at"))
-    upd_str = ""
-    if updated is not None:
-        upd_str = updated.strftime("%d.%m.%Y")
-    title = heading("📊 ", Bold("СТАТИСТИКА ЗА ВСЁ ВРЕМЯ"), level=1)
-
     # Пустая статистика — одно короткое сообщение
     if (a_agg.get("total_completed", 0) == 0
             and anime_insights is None
             and not any(manga_subsets.values())
             and not unreadable_collection and not unreadable_anime):
         return Report((unit(
-            section(title),
+            section(title_items[0]),
             section(line(Italic("Статистика ещё не собрана. Дай боту немного времени."))),
         ),))
 
-    a_total = a_agg.get("total_completed", 0)
+    anime = _anime_all_unit(a_agg, unreadable_anime, anime_insights, header)
+    reading_units = tuple(
+        _reading_all_unit(
+            key, titles, manga_titles,
+            unreadable_collection=key == "unknown" and unreadable_collection,
+        )
+        for key, titles in manga_subsets.items()
+        if titles or (key == "unknown" and unreadable_collection)
+    )
+    return Report((anime, *reading_units))
 
-    # ── Аниме ───────────────────────────────────
-    title_items: list[Heading | Line] = [title]
-    if upd_str:
-        title_items.append(line(Italic(f"актуально на {upd_str}")))
-    anime_sections = [section(*title_items)]
-    anime_sections.append(section(_header_line("🎬", "АНИМЕ")))
+
+def _anime_all_unit(
+    a_agg: dict, unreadable_anime: bool, anime_insights: Section | None, header: Section,
+) -> Unit:
+    """Собрать аниме-часть отчёта на сохранённых агрегатах."""
+    a_total = a_agg.get("total_completed", 0)
+    anime_sections = [header, section(_header_line("🎬", "АНИМЕ"))]
 
     # Акцент сверху: сколько посмотрено · эпизоды/время, средняя оценка
     eps = a_agg.get("total_episodes_watched", 0)
@@ -1957,22 +1975,26 @@ def build_stats_all_messages(stats: dict) -> Report:
     if anime_insights:
         anime_sections.append(anime_insights)
 
-    reading_units = []
-    for category, aggregate in manga_aggregates.items():
-        if not manga_subsets[category] and not (
-            category == "unknown" and unreadable_collection
-        ):
-            continue
-        reading_unit = _manga_all_unit(category, aggregate)
-        if category != "unknown":
-            insights = _all_time_insights_section({
-                title_id: manga_titles[title_id]
-                for title_id in manga_subsets[category]
-            }, "manga")
-            if insights:
-                reading_unit = Unit((*reading_unit.sections, insights))
-        reading_units.append(reading_unit)
-    return Report((Unit(tuple(anime_sections)), *reading_units))
+    return Unit(tuple(anime_sections))
+
+
+def _reading_all_unit(
+    category: str, titles: dict, raw_titles: dict, *, unreadable_collection: bool,
+) -> Unit:
+    """Собрать часть отчёта по одной известной или неопределённой категории чтения."""
+    aggregate = recompute_aggregates("manga", titles)
+    aggregate["unreadable_collection"] = unreadable_collection
+    if category == "unknown":
+        aggregate["unreadable_titles"] = sum(
+            not isinstance(record, dict) for record in raw_titles.values()
+        )
+    reading = _manga_all_unit(category, aggregate)
+    if category == "unknown":
+        return reading
+    insights = _all_time_insights_section(
+        {title_id: raw_titles[title_id] for title_id in titles}, "manga",
+    )
+    return Unit((*reading.sections, insights)) if insights else reading
 
 
 def _manga_all_unit(category: str, m_agg: dict) -> Unit:
@@ -2085,27 +2107,68 @@ def _prepare_quarter_report(cur: dict, stats_all: dict) -> dict:
     return report
 
 
-def build_current_stats_messages(cur: dict, stats_all: dict) -> Report:
+def _current_quarter_view(cur: dict, calendar: str) -> dict:
+    """Показать календарный квартал, пока очередь доставляет старые отчёты."""
+    if cur.get("period") == calendar:
+        return cur
+    # В старом формате есть события только сохранённого квартала.
+    periods = cur[EVENT_TIME_KEY]["periods"] if EVENT_TIME_KEY in cur else {}
+    start = period_start(calendar)
+    return {
+        **cur,
+        "period": calendar,
+        "period_start": start,
+        "tracking_since": start,
+        "events": deepcopy(periods.get(calendar, {}).get("events", [])),
+    }
+
+
+def build_quarter_cards(
+    cur: dict, stats_all: dict, categories: tuple[str, ...], *, current: bool = False,
+) -> tuple[QuarterCard, ...]:
+    """Использовать выборки подробного отчёта и не вычислять итоги по всему списку."""
+    if current:
+        cur = _current_quarter_view(cur, current_quarter())
+    report = _prepare_quarter_report(cur, stats_all)
+    samples = {"anime": report["anime"], **report["manga_split"]}
+    partial = EVENT_TIME_KEY in cur or _is_partial_quarter(cur)
+    cards = []
+    for category in categories:
+        sample = samples[category]
+        completed = sample["completed"]
+        scores = [record["score"] for record in completed if personal_score(record.get("score")) is not None]
+        genres, coverage = rank_completed_genres(record.get("genres", ()) for record in completed)
+        cards.append(QuarterCard(
+            category, cur["period"], len(completed), len(sample["dropped"]), sample["planned"],
+            Fraction(sum(scores), len(scores)) if scores else None, len(scores), genres, coverage, partial,
+        ))
+    return tuple(cards)
+
+
+def build_current_stats_messages(
+    cur: dict, stats_all: dict, *, category: str | None = None,
+) -> Report:
     """Типизированный текущий квартал с отдельными категориями чтения."""
-    calendar = current_quarter()
-    if EVENT_TIME_KEY in cur and cur["period"] != calendar:
-        # Доставка старого отчёта не превращает его квартал в текущий экран.
-        cur = {**cur, "period": calendar, "period_start": period_start(calendar),
-               "tracking_since": period_start(calendar),
-               "events": deepcopy(cur[EVENT_TIME_KEY]["periods"].get(calendar, {}).get("events", []))}
+    cur = _current_quarter_view(cur, current_quarter())
     title_label = tracking_period_label(cur)
 
     report = _prepare_quarter_report(cur, stats_all)
     anime = report["anime"]
 
     header_lines = [heading("📊 ", Bold(f"СТАТИСТИКА {title_label.upper()}"), level=1)]
-    header_lines.extend(_quarter_source_notices(stats_all))
+    header_lines.extend(_quarter_source_notices(stats_all, category))
     header_lines.extend(_event_time_notices(cur))
     if _is_partial_quarter(cur):
         header_lines.append(line(Italic(
             "⚠️ Квартал отслеживается не с самого начала — данные неполные."
         )))
 
+    if category in ("manga", "ranobe"):
+        reading = report["manga_split"][category]
+        return Report((_media_quarter_unit(
+            category, reading["completed"], reading["dropped"], reading["planned"],
+            section(*header_lines),
+        ),))
     anime_unit = _media_quarter_unit(
         "anime",
         anime["completed"],
@@ -2113,15 +2176,18 @@ def build_current_stats_messages(cur: dict, stats_all: dict) -> Report:
         anime["planned"],
         section(*header_lines),
     )
-    return Report((anime_unit, *_manga_quarter_units(report)))
+    return Report((anime_unit,)) if category == "anime" else Report((
+        anime_unit, *_manga_quarter_units(report),
+    ))
 
 
-def _quarter_source_notices(stats_all: dict) -> list[Line]:
+def _quarter_source_notices(stats_all: dict, category: str | None = None) -> list[Line]:
     """Не скрывать повреждение источника, сохраняя известные события квартала."""
+    domain = "manga" if category == "ranobe" else category
     return [
         line(f"⚠️ Не удалось прочитать список {label}; показаны известные события.")
         for media, label in (("anime", "аниме"), ("manga", "манги и ранобэ"))
-        if _report_media_mapping(stats_all, media, "titles")[1]
+        if domain in (None, media) and _report_media_mapping(stats_all, media, "titles")[1]
     ]
 
 

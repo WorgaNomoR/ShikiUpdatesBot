@@ -42,7 +42,7 @@ async def test_stats_command_opens_shared_guarded_public_menu(monkeypatch):
     assert state.data["main_menu_screen"] == "stats"
     send.assert_awaited_once()
     callbacks = {button.callback_data for row in send.await_args.args[1].keyboard.inline_keyboard for button in row}
-    assert {"menu:stats:current", "menu:stats:all"} <= callbacks
+    assert {"menu:stats:anime", "menu:stats:manga", "menu:stats:ranobe", "menu:stats:combined"} <= callbacks
     assert not any("achievements" in (value or "") for value in callbacks)
 
 
@@ -1143,8 +1143,8 @@ async def test_main_menu_handles_quarter_error_without_empty_report(monkeypatch,
     monkeypatch.setattr("handlers._quarter_state_diagnostic", diagnostic)
     monkeypatch.setattr("handlers.deliver_report", delivery)
     user_id = handlers.OWNER_ID if owner else 777
-    callback = _callback("menu:stats:current", user_id=user_id)
-    state = _state(screen="stats", user_id=user_id)
+    callback = _callback("menu:stats:anime:current:detail", user_id=user_id)
+    state = _state(screen="stats:anime:current", user_id=user_id)
     await handlers.main_menu_cb(callback, state)
     assert state.state is None
     diagnostic.assert_awaited_once_with(callback.message.bot, error)

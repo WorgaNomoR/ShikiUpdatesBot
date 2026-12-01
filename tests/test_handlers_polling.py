@@ -1916,8 +1916,10 @@ async def test_split_quarter_plan_resumes_frozen_ranobe_after_reload(quarter_del
     pending = reloaded["pending_quarter_delivery"]
     frozen = deepcopy(pending["report_units"])
     assert pending["next_unit"] == 2
-    assert len(frozen) == 5
-    frozen_text = [json.dumps(unit["content"], ensure_ascii=False) for unit in frozen]
+    details, photos = frozen[:-2], frozen[-2:]
+    assert len(details) == 5
+    assert [unit["caption"].split(" · ")[0] for unit in photos] == ["Манга", "Ранобэ"]
+    frozen_text = [json.dumps(unit["content"], ensure_ascii=False) for unit in details]
     assert (
         "Манга" in frozen_text[1]
         and "Ранобэ" in frozen_text[2]
@@ -1926,13 +1928,16 @@ async def test_split_quarter_plan_resumes_frozen_ranobe_after_reload(quarter_del
     quarter_delivery_env.assert_not_awaited()
     # Новые метаданные после рестарта не переклассифицируют уже замороженный отчёт.
     stats["manga"]["titles"]["2"]["kind"] = "manga"
-    monkeypatch.setattr("handlers.build_quarterly_report_messages", MagicMock(side_effect=AssertionError("rebuild")))
+    build = MagicMock(wraps=handlers.build_quarterly_report_messages)
+    monkeypatch.setattr("handlers.build_quarterly_report_messages", build)
     bot.send_rich_message.reset_mock(side_effect=True)
     await handlers.rotate_quarter_if_needed(bot, reloaded, stats, resync=False)
+    build.assert_not_called()
     assert [
         call.kwargs["rich_message"].model_dump(mode="json", exclude_none=True)
         for call in bot.send_rich_message.await_args_list
-    ] == [unit["content"] for unit in frozen[2:]]
+    ] == [unit["content"] for unit in details[2:]]
+    assert [call.kwargs["caption"] for call in bot.send_photo.await_args_list] == [unit["caption"] for unit in photos]
     assert storage.load_stats_current(strict=True)["last_report_sent"] == "2026-Q3"
     sync.assert_not_awaited()
     quarter_delivery_env.assert_awaited_once()
