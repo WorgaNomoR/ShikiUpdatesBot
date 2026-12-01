@@ -2109,11 +2109,18 @@ def _prepare_quarter_report(cur: dict, stats_all: dict) -> dict:
 
 def _current_quarter_view(cur: dict, calendar: str) -> dict:
     """Показать календарный квартал, пока очередь доставляет старые отчёты."""
-    if EVENT_TIME_KEY not in cur or cur["period"] == calendar:
+    if cur.get("period") == calendar:
         return cur
+    # В старом формате есть события только сохранённого квартала.
+    periods = cur[EVENT_TIME_KEY]["periods"] if EVENT_TIME_KEY in cur else {}
     start = period_start(calendar)
-    return {**cur, "period": calendar, "period_start": start, "tracking_since": start,
-            "events": deepcopy(cur[EVENT_TIME_KEY]["periods"].get(calendar, {}).get("events", []))}
+    return {
+        **cur,
+        "period": calendar,
+        "period_start": start,
+        "tracking_since": start,
+        "events": deepcopy(periods.get(calendar, {}).get("events", [])),
+    }
 
 
 def build_quarter_cards(
@@ -2121,12 +2128,7 @@ def build_quarter_cards(
 ) -> tuple[QuarterCard, ...]:
     """Использовать выборки подробного отчёта и не вычислять итоги по всему списку."""
     if current:
-        calendar = current_quarter()
-        cur = _current_quarter_view(cur, calendar)
-        if cur["period"] != calendar:
-            # Старый формат хранит только отслеживаемый квартал. Его события
-            # нельзя показывать под названием другого календарного периода.
-            cur = {"period": calendar, "events": []}
+        cur = _current_quarter_view(cur, current_quarter())
     report = _prepare_quarter_report(cur, stats_all)
     samples = {"anime": report["anime"], **report["manga_split"]}
     partial = EVENT_TIME_KEY in cur or _is_partial_quarter(cur)

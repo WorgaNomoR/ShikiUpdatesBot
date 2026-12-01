@@ -829,11 +829,12 @@ events. The mean uses available effective personal scores for titles completed i
 including score removals. Genre counts use completed titles with known genres, once per title
 per genre, and show incomplete coverage. A card requires at least one of the three outcomes
 or additions. Event-time and partially tracked quarters disclose the limits of available history.
-On demand, the current UTC calendar quarter is selected even while a backlog closes older
-quarters. The worker reads locally published title metadata and renders without the all-time
-cache. For automatic delivery, the closed quarter and metadata are shared with the detailed
-report. Its cards are drawn with the bundled logo and use the same bounded rendering worker.
-The caption identifies the category, period and project.
+Both on-demand formats select the current UTC calendar quarter even while a backlog closes
+older quarters. If legacy state still tracks an older quarter, the current view has no events
+and the stored events remain available for the closed quarter. The card worker reads locally
+published title metadata and renders without the all-time cache. For automatic delivery, the
+closed quarter and metadata are shared with the detailed report. Its cards use the bundled
+logo and the same bounded rendering worker. The caption identifies the category, period and project.
 
 The overview O includes every usable unique entry, including planned titles. R is the
 explicitly rated non-planned selection. P is the subset with a finite paired community rating.

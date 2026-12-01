@@ -253,6 +253,7 @@ async def test_period_and_format_dispatch_the_selected_report_once(monkeypatch, 
     load_current = Mock(return_value=current)
     monkeypatch.setattr("handlers.load_stats_all", load_all)
     monkeypatch.setattr("handlers.load_stats_current", load_current)
+    monkeypatch.setattr("stats.current_quarter", lambda: current["period"])
     delivery = AsyncMock(return_value=ReportDeliveryResult(True, 1, 1))
     monkeypatch.setattr("handlers.deliver_report", delivery)
     monkeypatch.setattr("handlers._cleanup_inline_command", AsyncMock())

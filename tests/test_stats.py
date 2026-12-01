@@ -967,6 +967,7 @@ async def test_comment_is_excluded_from_derived_and_historical_consumers(
 
     assert comment_marker not in json.dumps(stats["anime"]["aggregates"], ensure_ascii=False)
 
+    monkeypatch.setattr("stats.current_quarter", lambda: "2026-Q3")
     reports = (
         smod.build_stats_all_messages(stats),
         smod.build_current_stats_messages(cur, stats),
@@ -1412,12 +1413,19 @@ def test_stats_all_translates_ranobe_kinds(kind):
     assert "ranobe" not in manga_message
 
 
+@pytest.fixture
+def q2_report_clock(monkeypatch):
+    monkeypatch.setattr("stats.current_quarter", lambda: "2026-Q2")
+
+
+@pytest.mark.usefixtures("q2_report_clock")
 def test_smoke_build_current_returns_report():
     cur = {"period": "2026-Q2", "period_start": "2026-04-01T00:00:00",
            "tracking_since": "2026-04-01T00:00:00", "events": []}
     assert isinstance(smod.build_current_stats_messages(cur, _populated_stats()), Report)
 
 
+@pytest.mark.usefixtures("q2_report_clock")
 def test_current_and_quarterly_reports_keep_distinct_structure():
     cur = {"period": "2026-Q2", "period_start": "2026-04-01T00:00:00",
            "tracking_since": "2026-04-01T00:00:00", "events": []}
@@ -1445,6 +1453,7 @@ def test_current_and_quarterly_reports_keep_distinct_structure():
     )
 
 
+@pytest.mark.usefixtures("q2_report_clock")
 def test_quarter_report_links_contain_canonical_domain_once():
     stats = _populated_stats()
     stats["anime"]["titles"] = {
@@ -1478,6 +1487,7 @@ def test_quarter_report_links_contain_canonical_domain_once():
         ]
 
 
+@pytest.mark.usefixtures("q2_report_clock")
 def test_quarter_top_marks_ranked_titles_with_saved_poster_slots():
     stats = _populated_stats()
     stats["anime"]["titles"] = {
@@ -1585,6 +1595,7 @@ def test_prepare_quarter_report_collects_each_media_and_event_type():
     42,
     True,
 ])
+@pytest.mark.usefixtures("q2_report_clock")
 def test_quarter_reports_treat_non_list_events_as_empty(invalid_events):
     cur = {"period": "2026-Q2", "period_start": "2026-04-01T00:00:00",
            "tracking_since": "2026-04-01T00:00:00", "events": invalid_events}
@@ -1603,6 +1614,7 @@ def test_quarter_reports_treat_non_list_events_as_empty(invalid_events):
     assert len(quarterly) == 1
 
 
+@pytest.mark.usefixtures("q2_report_clock")
 def test_quarter_reports_normalize_event_id_and_score_fields():
     stats = _populated_stats()
     stats["anime"]["titles"] = {
@@ -2925,6 +2937,7 @@ def test_all_time_reading_without_completed_is_visible(status):
 
 
 @pytest.mark.parametrize("event_type", ["completed", "dropped", "planned"])
+@pytest.mark.usefixtures("q2_report_clock")
 def test_current_split_keeps_missing_and_malformed_ids_visible(event_type, monkeypatch):
     stats = _split_stats_fixture()
     # Метаданные по повреждённому ключу не дают права угадывать категорию.
@@ -2992,6 +3005,7 @@ def test_all_time_reading_progress_uses_russian_count_forms():
     ("manga", 1, "Манга"),
     ("ranobe", 2, "Ранобэ"),
 ])
+@pytest.mark.usefixtures("q2_report_clock")
 def test_category_reports_reuse_selected_combined_sections(category, index, label):
     stats = _split_stats_fixture()
     stats["anime"]["titles"]["1"] = _anime_rec(year=2010)
@@ -3022,6 +3036,7 @@ def test_category_reports_reuse_selected_combined_sections(category, index, labe
     assert (cur, stats) == before
 
 
+@pytest.mark.usefixtures("q2_report_clock")
 def test_empty_selected_quarter_category_is_visible():
     cur = {"period": "2026-Q2", "events": []}
     report = smod.build_current_stats_messages(cur, storage._empty_stats_all(), category="ranobe")
@@ -3044,6 +3059,7 @@ def test_all_time_headlines_keep_only_cumulative_completion_metrics():
     assert len(manga_line.parts) == 3
 
 
+@pytest.mark.usefixtures("q2_report_clock")
 def test_empty_reading_categories_are_omitted_from_all_report_variants():
     stats = storage._empty_stats_all()
     stats["anime"]["titles"] = {"1": _anime_rec()}
@@ -3258,6 +3274,7 @@ def test_new_snapshot_roundtrip_keeps_raw_kinds_and_combined_schema(tmp_path, mo
     assert stats == before
 
 
+@pytest.mark.usefixtures("q2_report_clock")
 def test_split_reports_keep_typed_links_and_long_counter_chunks():
     stats = _split_stats_fixture()
     for tid in ("10", "20", "30"):
@@ -3349,6 +3366,7 @@ def test_all_time_malformed_titles_remain_visible_without_invented_stats(monkeyp
 
 @pytest.mark.parametrize("field", ["genres", "themes", "demographic", "publishers"])
 @pytest.mark.parametrize("value", [None, 42, True, "corrupt", {"bad": 1}, ("bad",), "missing", [], ["Valid"]])
+@pytest.mark.usefixtures("q2_report_clock")
 def test_manga_reports_normalize_taxonomy_lists_without_mutating_source(field, value):
     stats = storage._empty_stats_all()
     for tid, kind in enumerate(("manga", "novel", "future"), 1):
@@ -3420,6 +3438,7 @@ def test_absent_or_empty_manga_titles_is_not_reported_as_corrupt(manga):
 @pytest.mark.parametrize("media", ["anime", "manga"])
 @pytest.mark.parametrize("level", ["domain", "titles"])
 @pytest.mark.parametrize("bad", [None, [], [1], "broken", 42, True])
+@pytest.mark.usefixtures("q2_report_clock")
 def test_report_domain_boundaries_are_visible_and_read_only(media, level, bad):
     stats = _split_stats_fixture()
     if level == "domain":
@@ -3470,6 +3489,7 @@ def test_anime_aggregate_corruption_keeps_reading_report(field, bad):
     ("shiki_score", float("nan")), ("url", [1]),
     ("episodes_watched", float("inf")), ("chapters_read", float("inf")),
 ])
+@pytest.mark.usefixtures("q2_report_clock")
 def test_quarter_record_boundary_handles_corrupt_fields(media, field, value):
     stats = storage._empty_stats_all()
     record = {"title": "Kept", "kind": "manga" if media == "manga" else "tv",
@@ -4226,8 +4246,29 @@ def test_quarter_cards_use_existing_event_counts_and_quarter_scores(monkeypatch)
     assert (manga.completed, manga.planned, manga.mean) == (0, 1, None)
 
 
-def test_quarter_card_does_not_treat_unrotated_legacy_events_as_current(monkeypatch):
-    monkeypatch.setattr("stats.current_quarter", lambda: "2026-Q2")
-    cur = {"period": "2026-Q1", "events": [{"id": "1", "media": "anime", "event": "planned"}]}
-    (card,) = smod.build_quarter_cards(cur, {}, ("anime",), current=True)
-    assert card.period == "2026-Q2" and not card.available
+@pytest.mark.parametrize(("calendar", "start", "end", "has_data"), [
+    ("2026-Q3", "10.07.2026", "30.09.2026", True),
+    ("2026-Q4", "01.10.2026", "31.12.2026", False),
+])
+def test_legacy_current_report_and_card_use_the_same_calendar_quarter(monkeypatch, calendar, start, end, has_data):
+    monkeypatch.setattr("stats.current_quarter", lambda: calendar)
+    cur = {
+        "period": "2026-Q3",
+        "period_start": "2026-07-01T00:00:00+00:00",
+        "tracking_since": "2026-07-10T00:00:00+00:00",
+        "events": [{"id": "1", "media": "anime", "event": "completed", "score": 8}],
+    }
+    before = copy.deepcopy(cur)
+    stats_all = storage._empty_stats_all()
+    stats_all["anime"]["titles"]["1"] = _anime_rec(title="Legacy completion")
+
+    (card,) = smod.build_quarter_cards(cur, stats_all, ("anime",), current=True)
+    current_report = "".join(rendered_html(smod.build_current_stats_messages(cur, stats_all)))
+    closed_report = "".join(rendered_html(smod.build_quarterly_report_messages(cur, stats_all, None)))
+
+    assert (card.period, card.completed, card.available) == (calendar, int(has_data), has_data)
+    assert f"С {start} ПО {end}" in current_report
+    assert f"✅ <b>{int(has_data)}</b> завершено" in current_report
+    assert ("Legacy completion" in current_report) is has_data
+    assert "Legacy completion" in closed_report
+    assert cur == before
