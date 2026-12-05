@@ -1,5 +1,5 @@
 aiogram>=3.31.0,<4
 aiohttp
 python-dotenv
-pytrovich>=0.2,<0.3
+pytrovich>=0.2.1,<0.3
 Pillow>=13,<14
