@@ -36,6 +36,10 @@ from storage import (
     restorable_state_transaction,
     save_feedback_state,
 )
+from telegram_delivery import (
+    SendOutcome,
+    classify_send_error,
+)
 from utils import _subscriber_link
 
 _PROMPT = "Напиши комментарий одним сообщением."
@@ -190,6 +194,7 @@ async def _open_prompt(
     """Открыть ограниченный по времени ввод сообщения для одного отклика."""
     now = int(time.time())
     user_id = int(cid)
+    previous_ready = None
     async with restorable_state_transaction():
         state = load_feedback_state()
         event = state["events"].get(key)
@@ -204,7 +209,8 @@ async def _open_prompt(
         ):
             return
         input_until = min(now + feedback.COMMENT_WAIT, current["until"])
-        if now < current["ready"] and current["text"] is None:
+        if now < current["ready"] < input_until and current["text"] is None:
+            previous_ready = current["ready"]
             current["ready"] = input_until
             feedback.mark_changed(event, now)
             save_feedback_state(state)
@@ -219,24 +225,32 @@ async def _open_prompt(
             ),
             timeout=10,
         )
-    except (TimeoutError, TelegramAPIError):
-        return
+    except (TimeoutError, TelegramAPIError) as error:
+        if previous_ready is None or classify_send_error(error) is not SendOutcome.CONFIRMED_REJECTION:
+            return
+        prompt = None
 
-    discarded = prompt.message_id
+    discarded = prompt.message_id if prompt is not None else None
     async with restorable_state_transaction():
         now = int(time.time())
         if restorable_restore_generation() == generation:
             state = load_feedback_state()
             event = state["events"].get(key)
             row = event["responses"].get(cid) if event else None
-            if row == current and state["enabled"] and now < input_until and _membership(user_id) == row["membership"]:
-                previous_key = feedback.active_input(state, cid, now)
-                discarded = row["prompt"]
-                if previous_key is not None:
-                    previous = state["events"][previous_key]
-                    discarded = feedback.release_input(previous, previous["responses"][cid], now)
-                row.update(prompt=prompt.message_id, input_until=input_until)
-                save_feedback_state(state)
+            # Смена эмодзи сохраняет тот же отклик и его окно комментария.
+            if row is not None and row == {**current, "emoji": row["emoji"]}:
+                if prompt is None:
+                    row["ready"] = previous_ready
+                    feedback.mark_changed(event, now, pending_until=previous_ready)
+                    save_feedback_state(state)
+                elif state["enabled"] and now < input_until and _membership(user_id) == row["membership"]:
+                    previous_key = feedback.active_input(state, cid, now)
+                    discarded = row["prompt"]
+                    if previous_key is not None:
+                        previous = state["events"][previous_key]
+                        discarded = feedback.release_input(previous, previous["responses"][cid], now)
+                    row.update(prompt=prompt.message_id, input_until=input_until)
+                    save_feedback_state(state)
     if discarded is not None:
         await _remove_prompt(message.bot, user_id, discarded)
 

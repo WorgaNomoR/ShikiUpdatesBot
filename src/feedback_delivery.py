@@ -180,7 +180,7 @@ async def deliver_summary(bot, *, now: int | None = None, cleanup: bool = False)
         event.update(
             attempts=attempt,
             uncertain=target is None,
-            due=min(now + BACKOFF[attempt - 1], event["until"]),
+            due=min(now + BACKOFF[min(attempt, len(BACKOFF)) - 1], event["until"]),
         )
         save_feedback_state(state)
         generation = restorable_restore_generation()
@@ -231,8 +231,19 @@ async def deliver_summary(bot, *, now: int | None = None, cleanup: bool = False)
             event.update(due=future, attempts=0)
         elif isinstance(result.error, TelegramRetryAfter):
             pause = min(max(1, result.error.retry_after), BACKOFF[-1])
-            event["due"] = min(max(event["due"], now + pause), event["until"])
+            if event["due"] is not None:
+                event["due"] = min(max(event["due"], now + pause), event["until"])
         elif result.outcome is SendOutcome.CONFIRMED_REJECTION:
+            if (
+                target is not None
+                and isinstance(result.error, TelegramBadRequest)
+                and result.error.message.casefold().removeprefix("bad request: ") == "message to edit not found"
+            ):
+                event["message"] = None
+                future = min(
+                    (row["ready"] for row in event["responses"].values() if max(row["ready"], now) < row["until"]),
+                    default=None,
+                )
             event.update(due=future, attempts=0)
             log.warning("Telegram отклонил сводку откликов (%s).", type(result.error).__name__)
         save_feedback_state(state)

@@ -6,8 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from aiogram.exceptions import TelegramRetryAfter
-from aiogram.methods import SendMessage
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramRetryAfter,
+)
+from aiogram.methods import (
+    EditMessageText,
+    SendMessage,
+)
 
 import feedback_delivery as delivery
 import feedback_state as feedback
@@ -98,6 +104,84 @@ async def test_rate_limit_and_retry_deadline_are_restorable():
 
 
 @pytest.mark.asyncio
+async def test_last_attempt_reuses_the_longest_backoff():
+    event = _event()
+    now = event["due"]
+    event["responses"]["9"] = _row(now)
+    event["attempts"] = delivery.MAX_ATTEMPTS - 1
+    state = storage.load_feedback_state()
+    state["events"][KEY] = event
+    storage.save_feedback_state(state)
+
+    async def send(*args, **kwargs):
+        persisted = storage.load_feedback_state()["events"][KEY]
+        assert persisted["attempts"] == delivery.MAX_ATTEMPTS
+        assert persisted["due"] == now + delivery.BACKOFF[-1]
+        return SimpleNamespace(message_id=321)
+
+    await delivery.deliver_summary(SimpleNamespace(send_message=send), now=now)
+    assert storage.load_feedback_state()["events"][KEY]["message"] == 321
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_does_not_reschedule_a_removed_reaction():
+    event = _event()
+    now = event["due"]
+    event["responses"]["9"] = _row(now)
+    state = storage.load_feedback_state()
+    state["events"][KEY] = event
+    storage.save_feedback_state(state)
+
+    async def send(*args, **kwargs):
+        async with storage.restorable_state_transaction():
+            state = storage.load_feedback_state()
+            current = state["events"][KEY]
+            del current["responses"]["9"]
+            feedback.mark_changed(current, now)
+            storage.save_feedback_state(state)
+        raise TelegramRetryAfter(
+            method=SendMessage(chat_id=9, text="x"), message="retry", retry_after=120,
+        )
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=send))
+    assert await delivery.deliver_summary(bot, now=now) == 120
+    assert storage.load_feedback_state()["events"][KEY]["due"] is None
+    await delivery.deliver_summary(bot, now=now + 120)
+    bot.send_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_responses", [True, False])
+async def test_deleted_summary_is_replaced_only_with_current_responses(has_responses):
+    event = _event()
+    now = event["due"]
+    event["message"] = 185
+    if has_responses:
+        event["responses"]["9"] = _row(now, text="После удаления")
+    state = storage.load_feedback_state()
+    state["events"][KEY] = event
+    storage.save_feedback_state(state)
+
+    bot = AsyncMock()
+    bot.edit_message_text.side_effect = TelegramBadRequest(
+        method=EditMessageText(chat_id=9, message_id=185, text="x"),
+        message="Bad Request: message to edit not found",
+    )
+    bot.send_message.return_value = SimpleNamespace(message_id=321)
+    await delivery.deliver_summary(bot, now=now)
+    bot.send_message.assert_not_awaited()
+    assert storage.load_feedback_state()["events"][KEY]["message"] is None
+    await delivery.deliver_summary(bot, now=now + 1)
+
+    bot.edit_message_text.assert_awaited_once()
+    if has_responses:
+        bot.send_message.assert_awaited_once()
+        assert storage.load_feedback_state()["events"][KEY]["message"] == 321
+    else:
+        bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_restore_during_send_cannot_acknowledge_new_generation(monkeypatch):
     event = _event()
     now = event["due"]
@@ -106,13 +190,18 @@ async def test_restore_during_send_cannot_acknowledge_new_generation(monkeypatch
     state["events"][KEY] = event
     storage.save_feedback_state(state)
     generation = 0
+    restored = None
 
     async def send(*args, **kwargs):
-        nonlocal generation
-        generation += 1
-        storage.save_feedback_state(state)
+        nonlocal generation, restored
+        async with storage.restorable_state_transaction():
+            restored = storage.load_feedback_state()
+            generation += 1
+            storage.save_feedback_state(restored)
         return SimpleNamespace(message_id=77)
 
     monkeypatch.setattr(delivery, "restorable_restore_generation", lambda: generation)
     await delivery.deliver_summary(SimpleNamespace(send_message=send), now=now)
-    assert storage.load_feedback_state()["events"][KEY] == event
+    assert restored is not None
+    assert restored["events"][KEY]["attempts"] == 1
+    assert storage.load_feedback_state() == restored

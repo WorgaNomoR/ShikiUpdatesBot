@@ -72,8 +72,9 @@ async def test_damaged_feedback_archive_cannot_overwrite_authority(backup_env):
     original = _snapshot()
     storage.save_feedback_state(original)
     raw = io.BytesIO()
+    duplicate_version = '{"version":1,' + feedback.serialize(original)[1:]
     with zipfile.ZipFile(raw, "w") as archive:
-        archive.writestr(feedback.FILE_NAME, '{"version": 1, "version": 1}')
+        archive.writestr(feedback.FILE_NAME, duplicate_version)
     with pytest.raises(ValueError, match=feedback.FILE_NAME):
         await backup.restore_backup_zip(raw.getvalue())
     assert storage.load_feedback_state() == original

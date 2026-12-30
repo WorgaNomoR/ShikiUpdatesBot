@@ -11,6 +11,8 @@ from unittest.mock import (
 )
 
 import pytest
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
 from aiogram.types import Message
 
 import feedback_delivery as delivery
@@ -104,6 +106,31 @@ async def test_prompt_extends_silent_wait_and_accepts_plain_text(feedback_flow):
     assert flow.row() is None
     keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
     assert [button.style for button in keyboard[0]] == [None, None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_reaction", [True, False])
+async def test_rejected_prompt_restores_reaction_deadline(feedback_flow, replace_reaction):
+    flow = feedback_flow
+    await handlers.feedback_callback(flow.callback("r1"))
+    flow.clock[0] += 45
+
+    async def reject_prompt(*args, **kwargs):
+        if replace_reaction:
+            await handlers.feedback_callback(flow.callback("r2"))
+        raise TelegramForbiddenError(
+            method=SendMessage(chat_id=USER, text="x"), message="Forbidden: bot was blocked by the user",
+        )
+
+    flow.message.answer.side_effect = reject_prompt
+    await handlers.feedback_callback(flow.callback("c"))
+
+    row = flow.row()
+    assert row["ready"] == NOW + 60
+    assert row["prompt"] is None and row.get("input_until") is None
+    assert row["emoji"] == (2 if replace_reaction else 1)
+    event = storage.load_feedback_state()["events"][flow.key]
+    assert event["due"] == NOW + 60
 
 
 @pytest.mark.asyncio

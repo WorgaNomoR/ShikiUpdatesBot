@@ -727,13 +727,16 @@ reopened. Comment pages pack at most three complete HTML rows by visible UTF-16 
 including the profile links, copyable IDs, quoted comment text, title and pagination.
 
 A reaction starts a silent 60-second deadline. Opening the reply prompt before that deadline
-extends the wait to at most 15 minutes within the feedback window. The invitation's Cancel
+extends the wait to at most 15 minutes within the feedback window. A confirmed rejection
+of the invitation restores the previous deadline for that response. The invitation's Cancel
 button clears only its matching prompt, removes it from the chat and releases the saved
 reaction for delivery. Opening a fresh invitation later can update an existing summary. The independent single consumer publishes an attempt before Telegram and
 acknowledges against the restore generation and target lease after it. Later reactions and
 comments coalesce into edits. Only the owner can open the private paginated view. Removing
-the final response updates a known summary to empty. RetryAfter delays the consumer, while a
-lost initial send response can cause a repeat before a summary address is confirmed.
+the final response updates a known summary to empty. If Telegram confirms the summary is
+missing, clear its address and schedule a replacement for any remaining responses.
+RetryAfter delays the consumer. A lost initial send response can cause a repeat before
+a summary address is confirmed.
 
 The optional v1 JSON member admits new content up to 3 MiB and reserves progress within a 4 MiB cap. Read and
 restore validate the same profile/owner-bound format. Both backup modes filter expired
