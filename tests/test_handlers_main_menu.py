@@ -1153,3 +1153,27 @@ async def test_main_menu_handles_quarter_error_without_empty_report(monkeypatch,
         callback.message.bot.send_message.assert_not_awaited()
     else:
         callback.message.bot.send_message.assert_awaited_once_with(55, "⚠️ Статистика за текущий квартал временно недоступна.")
+
+
+@pytest.mark.asyncio
+async def test_owner_feedback_switch_persists_and_rejects_group_and_wrong_screen(backup_env):
+    from storage import feedback_enabled
+
+    owner = handlers.OWNER_ID
+    state = _state(screen="owner", user_id=owner, chat_id=owner)
+
+    def callback(action, chat_type="private"):
+        value = _callback(action, user_id=owner, chat_id=owner)
+        value.message.chat.type = chat_type
+        return value
+
+    await handlers.main_menu_cb(callback("menu:owner:feedback:off"), state)
+    assert feedback_enabled()
+    await handlers.main_menu_cb(callback("menu:owner:feedback"), state)
+    assert state.data["main_menu_screen"] == "owner:feedback"
+    await handlers.main_menu_cb(callback("menu:owner:feedback:off", "group"), state)
+    assert feedback_enabled()
+    await handlers.main_menu_cb(callback("menu:owner:feedback:off"), state)
+    assert not feedback_enabled()
+    await handlers.main_menu_cb(callback("menu:owner:feedback:on"), state)
+    assert feedback_enabled()

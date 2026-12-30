@@ -147,6 +147,7 @@ def test_owner_tools_prioritize_useful_actions_and_omit_version():
     assert _texts(view) == [
         "🎲 Подбор из планов",
         "📢 Рассылка",
+        "💬 Отклики подписчиков",
         "👥 Пользователи",
         "🗃 Банк фактов",
         "💾 Резервная копия",
@@ -155,6 +156,7 @@ def test_owner_tools_prioritize_useful_actions_and_omit_version():
     assert _callbacks(view) == [
         "menu:owner:pick",
         "menu:owner:broadcast",
+        "menu:owner:feedback",
         "menu:owner:users",
         "menu:owner:facts",
         "menu:owner:backup",
@@ -201,12 +203,14 @@ def test_every_screen_uses_one_versioned_artwork_from_central_registry():
         "owner": main_menu.owner_view(),
         "owner:backup": main_menu.owner_backup_view(),
         "owner:broadcast": main_menu.owner_broadcast_view(),
+        "owner:feedback": main_menu.owner_feedback_view(enabled=True),
     }
 
     assert set(views) == set(main_menu.MAIN_MENU_ASSETS)
     for key, view in views.items():
         assert view.artwork == key
         assert main_menu.MAIN_MENU_ASSETS[key].endswith("-v1.jpg")
+    assert main_menu.owner_feedback_view(enabled=False).artwork == "owner:feedback"
     for category in main_menu.LIST_MEDIA:
         assert main_menu.stats_period_view(category).artwork == f"lists:{category}"
         for period in ("current", "all"):

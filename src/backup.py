@@ -32,6 +32,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import BufferedInputFile
 
 import bot_achievement_catalog as bot_catalog
+import feedback_state as feedback
 from achievement_state import (
     ACHIEVEMENTS_FILE_NAME,
     parse_achievement_member,
@@ -135,6 +136,7 @@ _automatic_backup_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, a
 _IMPORT_ALLOWED_FILES: frozenset[str] = frozenset({
     "blocked_users.json", "facts.json", "subscribers.json", "stats_current.json",
     "update_state.json", "known_users.json", "user_alerts.json", "event_journal.json",
+    feedback.FILE_NAME,
     PROGRESS_FILE_NAME,
     ACHIEVEMENTS_FILE_NAME,
     BOT_ACHIEVEMENTS_FILE_NAME,
@@ -144,6 +146,7 @@ _STRICT_IMPORT_FILES: frozenset[str] = frozenset({
     "facts.json",
     "known_users.json",
     "user_alerts.json",
+    feedback.FILE_NAME,
     "event_journal.json",
     PROGRESS_FILE_NAME,
     ACHIEVEMENTS_FILE_NAME,
@@ -459,6 +462,16 @@ def _ensure_backup_generation(generation: int) -> None:
 def _active_history_members(cancelled: threading.Event, members: tuple) -> tuple:
     """Неактивированная migration preparation не входит в recovery-набор."""
     _raise_if_backup_cancelled(cancelled)
+    if any(member.name == feedback.FILE_NAME for member in members):
+        now = int(time.time())
+        filtered = []
+        for member in members:
+            if member.name == feedback.FILE_NAME:
+                state = feedback.parse(member.data, profile=SHIKI_USER, owner=OWNER_ID)
+                feedback.prune(state, now)
+                member = _BackupMember(member.name, feedback.serialize(state).encode("utf-8"))
+            filtered.append(member)
+        members = tuple(filtered)
     for member in members:
         if member.name == ACHIEVEMENTS_FILE_NAME:
             parse_achievement_member(member.data, profile=SHIKI_USER, owner_id=OWNER_ID)
@@ -995,6 +1008,16 @@ async def restore_backup_zip(raw: bytes) -> dict:
                     raise ValueError(f"Файл {name} в архиве повреждён; восстановление отменено") from None
                 pending[name] = compact_json(document)
                 continue
+            if name == feedback.FILE_NAME:
+                try:
+                    document = feedback.parse(zf.read(info), profile=SHIKI_USER, owner=OWNER_ID)
+                except (
+                    ValueError, OSError, RuntimeError, zipfile.BadZipFile,
+                    NotImplementedError, EOFError, zlib.error, lzma.LZMAError,
+                ):
+                    raise ValueError(f"Файл {name} в архиве повреждён; восстановление отменено") from None
+                pending[name] = feedback.serialize(document)
+                continue
             if name in {ACHIEVEMENTS_FILE_NAME, BOT_ACHIEVEMENTS_FILE_NAME}:
                 try:
                     if name == ACHIEVEMENTS_FILE_NAME:
@@ -1060,6 +1083,12 @@ async def restore_backup_zip(raw: bytes) -> dict:
         )
 
     async with restorable_state_transaction():
+        if feedback.FILE_NAME in pending:
+            document = feedback.parse(
+                pending[feedback.FILE_NAME].encode("utf-8"), profile=SHIKI_USER, owner=OWNER_ID,
+            )
+            feedback.prune(document, int(time.time()))
+            pending[feedback.FILE_NAME] = feedback.serialize(document)
         pending = _prepare_history_restore_candidate(pending)
         pending = _prepare_access_restore_candidate(pending)
         sizes = [json_publication_size(payload) for payload in pending.values()]

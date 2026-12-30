@@ -36,6 +36,10 @@ from config import (
     log,
 )
 from fact_bank import reload_fact_bank
+from feedback_delivery import (
+    CALLBACK_PREFIX,
+    run_feedback_delivery,
+)
 from handlers import (
     FACTS_APPLY_CALLBACK_PREFIX,
     FACTS_ASK_CLEAR_CALLBACK_PREFIX,
@@ -89,6 +93,11 @@ from handlers import (
     probe_owner_and_start,
     stats_menu_cb,
     version_refresh_cb,
+)
+from handlers_feedback import (
+    feedback_callback,
+    feedback_comment,
+    pending_feedback_text,
 )
 from healthcheck import start_health_server
 from profile_avatar import stop_profile_avatar
@@ -161,6 +170,15 @@ async def main() -> None:
     dp.message.register(cmd_blocklist, Command("blocklist"))
     dp.message.register(cmd_useralerts, Command("useralerts"))
     dp.message.register(
+        feedback_comment,
+        F.chat.type == "private",
+        F.text,
+        ~F.text.startswith("/"),
+        pending_feedback_text,
+        flags={REGISTRATION_NEUTRAL_FLAG: True},
+    )
+
+    dp.message.register(
         cmd_users,
         Command("users"),
         flags={REGISTRATION_NEUTRAL_FLAG: True},
@@ -231,6 +249,12 @@ async def main() -> None:
         F.data.startswith("pick:"),
     )
 
+    dp.callback_query.register(
+        feedback_callback,
+        F.data.startswith(CALLBACK_PREFIX),
+        flags={REGISTRATION_NEUTRAL_FLAG: True},
+    )
+
     # Единственная публично рекламируемая точка входа. Все старые команды
     # остаются зарегистрированными выше как hidden compatibility entrypoints.
     await bot.set_my_commands([
@@ -261,6 +285,7 @@ async def main() -> None:
         except OSError as e:
             log.warning("Не удалось установить обработчик закрытия консоли: %s", e)
 
+    feedback_task = asyncio.create_task(run_feedback_delivery(bot))
     try:
         await dp.start_polling(
             bot,
@@ -268,6 +293,8 @@ async def main() -> None:
         )
     finally:
         try:
+            feedback_task.cancel()
+            await asyncio.gather(feedback_task, return_exceptions=True)
             await stop_profile_avatar()
         finally:
             if close_guard is not None:

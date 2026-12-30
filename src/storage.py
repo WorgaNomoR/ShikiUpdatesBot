@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import bot_achievement_catalog as bot_catalog
+import feedback_state
 from achievement_state import (
     ACHIEVEMENTS_MAX_BYTES,
     AchievementStateError,
@@ -39,6 +40,7 @@ from config import (
     ACHIEVEMENTS_FILE,
     BLOCKED_USERS_FILE,
     BOT_ACHIEVEMENTS_FILE,
+    DATA_DIR,
     EVENT_JOURNAL_FILE,
     KNOWN_USERS_FILE,
     OWNER_ID,
@@ -172,6 +174,67 @@ def _atomic_write(path: "Path | str", data: str) -> None:
 # ═══════════════════════════════════════════════════════════════════
 #  ДОСТИЖЕНИЯ
 # ═══════════════════════════════════════════════════════════════════
+
+FEEDBACK_FILE = DATA_DIR / feedback_state.FILE_NAME
+_feedback_cache: tuple[tuple, dict] | None = None
+
+
+def _feedback_snapshot() -> dict:
+    """Читать только проверенную ревизию; вызывающие не меняют этот объект."""
+    global _feedback_cache
+    try:
+        stat = FEEDBACK_FILE.stat()
+        revision = (
+            FEEDBACK_FILE, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+            stat.st_ctime_ns, SHIKI_USER, OWNER_ID, restorable_restore_generation(),
+        )
+        if _feedback_cache is not None and _feedback_cache[0] == revision:
+            return _feedback_cache[1]
+        with FEEDBACK_FILE.open("rb") as stream:
+            raw = stream.read(min(stat.st_size, feedback_state.MAX_BYTES) + 1)
+    except FileNotFoundError:
+        _feedback_cache = None
+        return {"version": 1, "profile": SHIKI_USER, "owner": OWNER_ID, "events": {}, "enabled": True}
+    except OSError as exc:
+        _feedback_cache = None
+        raise feedback_state.FeedbackStateError("read") from exc
+    state = feedback_state.parse(raw, profile=SHIKI_USER, owner=OWNER_ID)
+    _feedback_cache = (revision, state)
+    return state
+
+
+def load_feedback_state() -> dict:
+    """Вернуть изолированный снимок для возможной атомарной публикации."""
+    return deepcopy(_feedback_snapshot())
+
+
+def feedback_enabled() -> bool:
+    """Прочитать общее разрешение без копирования комментариев."""
+    return _feedback_snapshot()["enabled"]
+
+
+def feedback_accepts_text(user_id: int, now: int) -> bool:
+    """Проверить ожидание текста по неизменяемому снимку."""
+    state = _feedback_snapshot()
+    return state["enabled"] and feedback_state.active_input(state, str(user_id), now) is not None
+
+
+def feedback_event_expiry(key: str) -> int:
+    """Прочитать срок одного события без копирования всех откликов."""
+    event = _feedback_snapshot()["events"].get(key)
+    return event["until"] if event is not None else 0
+
+
+def save_feedback_state(state: dict, *, admission: bool = False) -> None:
+    """Публиковать только под общей транзакцией восстановления."""
+    global _feedback_cache
+    payload = feedback_state.serialize(state, admission=admission)
+    try:
+        _atomic_write(FEEDBACK_FILE, payload)
+        _feedback_cache = None
+    except OSError as exc:
+        raise feedback_state.FeedbackStateError("write") from exc
+
 
 def load_bot_achievement_state() -> dict | None:
     """Отсутствие позволяет baseline; ошибка не подменяет сохранённые пороги."""

@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import (
+    ANY,
     AsyncMock,
     patch,
 )
@@ -24,6 +25,7 @@ from aiogram.exceptions import (
 from aiogram.methods import SendMessage
 
 import backup
+import feedback_state
 import handlers
 import notification_delivery as delivery
 import storage
@@ -786,7 +788,7 @@ async def test_compaction_write_failure_does_not_delay_due_delivery(
     await delivery.dispatch_notifications(bot)
     assert failures == [True]
     bot.send_message.assert_awaited_once_with(
-        chat_id=10, **journal["outbox"]["records"][1]["payload"],
+        chat_id=10, reply_markup=ANY, **journal["outbox"]["records"][1]["payload"],
     )
     current = storage.load_event_journal()
     assert current["outbox"]["records"][0] == journal["outbox"]["records"][0]
@@ -830,7 +832,7 @@ async def test_compaction_changed_revalidates_restored_authority_before_delivery
     if coherent:
         await delivery.dispatch_notifications(bot)
         bot.send_message.assert_awaited_once_with(
-            chat_id=10, **{**journal["outbox"]["records"][1]["payload"], "text": "restored payload"},
+            chat_id=10, reply_markup=ANY, **{**journal["outbox"]["records"][1]["payload"], "text": "restored payload"},
         )
         current = storage.load_event_journal()
         assert current["journal_id"] == "f" * 32
@@ -1318,3 +1320,37 @@ async def test_split_coalesced_status_keeps_both_ids_owed_until_every_part_finis
     assert all(unit["recipients"]["20"]["status"] == "delivered" for unit in actual)
     assert journal["outbox"]["completed_seq"] == 0
     assert all(record["plan_id"] == plan["plan_id"] and "recipients" not in record for record in journal["outbox"]["records"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coalesced", [False, True])
+async def test_standalone_feedback_controls_bind_source_recipient_and_first_possible_attempt(
+    outbox_env, journal_factory, coalescing_journal_factory, coalesced,
+):
+    if coalesced:
+        await _enqueue(coalescing_journal_factory, count=2, digest=True)
+    else:
+        await _enqueue(journal_factory, count=1)
+    cutoff = int(outbox_env[0]) + feedback_state.WINDOW
+
+    bot = AsyncMock()
+
+    async def send(**kwargs):
+        if kwargs["chat_id"] == 10 and bot.send_message.await_count < 4:
+            raise TimeoutError
+
+    bot.send_message.side_effect = send
+    await delivery.dispatch_notifications(bot)
+    first_calls = {call.kwargs["chat_id"]: call.kwargs for call in bot.send_message.await_args_list}
+    assert "reply_markup" not in first_calls[-100]
+    assert "reply_markup" in first_calls[20]
+    token = first_calls[10]["reply_markup"].inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
+    lease = storage.notification_memberships()[10]
+    journal_id = storage.load_event_journal()["journal_id"]
+    key = feedback_state.event_key(journal_id, 2 if coalesced else 1)
+    assert feedback_state.read_token(token, lease, 10, int(outbox_env[0])) == (key, cutoff)
+
+    outbox_env[0] += 60
+    await delivery.dispatch_notifications(bot)
+    assert bot.send_message.await_args.kwargs["chat_id"] == 10
+    assert bot.send_message.await_args.kwargs["reply_markup"] == first_calls[10]["reply_markup"]

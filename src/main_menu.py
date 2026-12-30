@@ -86,6 +86,7 @@ MAIN_MENU_ASSETS: Mapping[str, str] = MappingProxyType({
     "owner": "owner-v1.jpg",
     "owner:backup": "owner-backup-v1.jpg",
     "owner:broadcast": "owner-broadcast-v1.jpg",
+    "owner:feedback": "owner-feedback-v1.jpg",
 })
 
 
@@ -291,6 +292,7 @@ def owner_view() -> MenuView:
     rows = (
         (MenuEntry("🎲 Подбор из планов", "menu:owner:pick"),),
         (MenuEntry("📢 Рассылка", "menu:owner:broadcast"),),
+        (MenuEntry("💬 Отклики подписчиков", "menu:owner:feedback"),),
         (MenuEntry("👥 Пользователи", "menu:owner:users"),),
         (MenuEntry("🗃 Банк фактов", "menu:owner:facts"),),
         (MenuEntry("💾 Резервная копия", "menu:owner:backup"),),
@@ -301,6 +303,19 @@ def owner_view() -> MenuView:
         keyboard=_keyboard(rows),
         artwork="owner",
     )
+
+
+def owner_feedback_view(enabled: bool) -> MenuView:
+    """Показать общее состояние откликов и переход к противоположному."""
+    label, action = ("Выключить", "off") if enabled else ("Включить", "on")
+    rows = (
+        (MenuEntry(label, f"menu:owner:feedback:{action}"),),
+        (MenuEntry("⬅️ Назад", "menu:owner"),),
+    )
+    status = "Бот принимает отклики." if enabled else "Приём новых откликов выключен."
+    caption = f"{status} Настройка действует на уведомления и рассылки."
+    text = f"💬 <b>Отклики подписчиков</b>\n\n{caption}"
+    return MenuView(text=text, keyboard=_keyboard(rows), artwork="owner:feedback", caption=caption)
 
 
 def owner_backup_view() -> MenuView:
