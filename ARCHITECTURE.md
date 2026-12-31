@@ -725,6 +725,8 @@ Only bot-authored private controls and input from a matching live subscription a
 Explicit set and remove actions make retries of the same button idempotent. One durable
 invitation per subscriber accepts an ordinary private message of up to 1,000 characters.
 Per-message keyboard edits serialize and read the current selection before sending.
+Telegram callback acknowledgement is best-effort. An expired acknowledgement leaves
+accepted actions free to update the keyboard, open or close input, or display comments.
 The explicit comment click records the Telegram update ID and input deadline before sending
 the invitation. Concurrent text waits for the send to settle and must follow the click and
 any confirmed prompt ID. An uncertain send preserves that bounded authorization. A confirmed

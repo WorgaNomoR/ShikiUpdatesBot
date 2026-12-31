@@ -86,6 +86,14 @@ def _membership(user_id: int) -> str | None:
     return notification_memberships().get(user_id)
 
 
+async def _acknowledge_callback(callback: CallbackQuery) -> None:
+    """По возможности снять индикатор нажатия кнопки."""
+    try:
+        await callback.answer()
+    except TelegramAPIError:
+        pass
+
+
 @_safe_feedback
 async def feedback_callback(callback: CallbackQuery, event_update: Update) -> None:
     """Применить явную установку/снятие, чтобы повтор одного запроса был безопасен."""
@@ -171,7 +179,7 @@ async def feedback_callback(callback: CallbackQuery, event_update: Update) -> No
     if not available:
         await callback.answer(notice, show_alert=True)
         return
-    await callback.answer()
+    await _acknowledge_callback(callback)
     if action == "c":
         if cid not in _opening_prompts:
             settled = asyncio.Event()
@@ -230,7 +238,7 @@ async def _cancel_registered_prompt(callback: CallbackQuery, key: str, input_upd
     if not available:
         await callback.answer(_UNAVAILABLE, show_alert=True)
         return
-    await callback.answer()
+    await _acknowledge_callback(callback)
     await _remove_prompt(callback.bot, user_id, message.message_id)
 
 
@@ -454,7 +462,7 @@ async def _show_comments(callback: CallbackQuery, token: str) -> None:
         await callback.answer("Комментарии недоступны.", show_alert=True)
         return
     text, markup, from_summary = awaitable
-    await callback.answer()
+    await _acknowledge_callback(callback)
     if from_summary:
         await callback.message.answer(text, parse_mode="HTML", reply_markup=markup)
     else:

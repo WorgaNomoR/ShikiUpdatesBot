@@ -14,8 +14,14 @@ from unittest.mock import (
 )
 
 import pytest
-from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import SendMessage
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+)
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    SendMessage,
+)
 from aiogram.types import (
     Message,
     Update,
@@ -123,6 +129,45 @@ async def test_prompt_extends_silent_wait_and_accepts_plain_text(feedback_flow):
     assert flow.row() is None
     keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
     assert [button.style for button in keyboard[0]] == [None, None, None]
+
+
+@pytest.mark.asyncio
+async def test_expired_callback_answer_does_not_interrupt_feedback_controls(feedback_flow):
+    flow = feedback_flow
+    error = TelegramBadRequest(
+        method=AnswerCallbackQuery(callback_query_id="test"), message="Bad Request: query is too old",
+    )
+
+    reaction = flow.callback("r1")
+    reaction.answer.side_effect = error
+    await flow.click(reaction)
+    keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
+    assert keyboard[0][1].style == "primary"
+    assert "Добавить комментарий" in keyboard[1][0].text
+
+    comment = flow.callback("c")
+    comment.answer.side_effect = error
+    await flow.click(comment)
+    assert flow.row()["prompt"] == 42
+
+    button = flow.message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    cancel = flow.callback("k", source=_message(42), data=button.callback_data)
+    cancel.answer.side_effect = error
+    await flow.click(cancel)
+    assert flow.row()["prompt"] is None
+    flow.message.bot.delete_message.assert_awaited_once_with(USER, 42)
+
+    flow.message.answer.return_value = SimpleNamespace(message_id=43)
+    await flow.click(flow.callback("c"))
+    assert flow.row()["prompt"] == 43
+    remove = flow.callback("x1")
+    remove.answer.side_effect = error
+    await flow.click(remove)
+    assert flow.row() is None
+    keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
+    assert len(keyboard) == 1
+    assert all(button.style is None for button in keyboard[0])
+    assert flow.message.bot.delete_message.await_args.args == (USER, 43)
 
 
 @pytest.mark.asyncio
