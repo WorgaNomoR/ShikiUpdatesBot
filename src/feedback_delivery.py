@@ -251,6 +251,8 @@ async def deliver_summary(bot, *, now: int | None = None, cleanup: bool = False)
                     (row["ready"] for row in event["responses"].values() if max(row["ready"], now) < row["until"]),
                     default=None,
                 )
+            elif event["revision"] != version:
+                future = event["due"]
             event.update(due=future, attempts=0)
             log.warning("Telegram отклонил сводку откликов (%s).", type(result.error).__name__)
         save_feedback_state(state)

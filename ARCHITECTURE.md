@@ -735,6 +735,8 @@ acknowledges against the restore generation and target lease after it. Later rea
 comments coalesce into edits. Only the owner can open the private paginated view. Removing
 the final response updates a known summary to empty. If Telegram confirms the summary is
 missing, clear its address and schedule a replacement for any remaining responses.
+Other confirmed rejections preserve the delivery deadline of a newer revision queued
+during the attempt.
 RetryAfter delays the consumer. The attempt records the revision it tried to deliver.
 After the final retry fails, a newer revision renews the budget when the stored backoff
 ends. An older state without an attempt revision binds its current budget to the revision

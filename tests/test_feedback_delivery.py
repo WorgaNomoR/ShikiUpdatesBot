@@ -204,6 +204,53 @@ async def test_rate_limit_does_not_reschedule_a_removed_reaction():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target, new_reaction", [(None, True), (185, True), (185, False)])
+async def test_confirmed_rejection_keeps_only_the_schedule_for_a_new_reaction(target, new_reaction):
+    event = _event()
+    now = event["due"]
+    new_ready = now + feedback.REACTION_WAIT
+    event["message"] = target
+    event["responses"]["9"] = _row(now)
+    state = storage.load_feedback_state()
+    state["events"][KEY] = event
+    storage.save_feedback_state(state)
+
+    bot = AsyncMock()
+    request = bot.send_message if target is None else bot.edit_message_text
+    method = (
+        SendMessage(chat_id=9, text="x") if target is None
+        else EditMessageText(chat_id=9, message_id=target, text="x")
+    )
+
+    async def reject(*args, **kwargs):
+        if new_reaction:
+            async with storage.restorable_state_transaction():
+                state = storage.load_feedback_state()
+                current = state["events"][KEY]
+                current["responses"]["10"] = _row(new_ready)
+                feedback.mark_changed(current, now, pending_until=new_ready)
+                storage.save_feedback_state(state)
+        raise TelegramBadRequest(method=method, message="Bad Request: message text is empty")
+
+    request.side_effect = reject
+    await delivery.deliver_summary(bot, now=now)
+    current = storage.load_feedback_state()["events"][KEY]
+    assert current["attempts"] == 0
+    assert current["due"] == (new_ready if new_reaction else None)
+
+    request.side_effect = None
+    request.return_value = SimpleNamespace(message_id=321)
+    await delivery.deliver_summary(bot, now=new_ready - 1)
+    request.assert_awaited_once()
+    await delivery.deliver_summary(bot, now=new_ready)
+    if new_reaction:
+        assert request.await_count == 2
+        assert "🔥 2" in request.await_args.args[-1]
+    else:
+        request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("has_responses", [True, False])
 async def test_deleted_summary_is_replaced_only_with_current_responses(has_responses):
     event = _event()
