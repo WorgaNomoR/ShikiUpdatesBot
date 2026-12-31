@@ -45,6 +45,12 @@
 - Before a PR, run `pytest tests/`, `ruff check .`, and `git diff --check` when the environment provides the required tools. If verification cannot run, report that limitation explicitly.
 - When running Git-based review tools through WSL on a Windows checkout, compare the selected file set with Windows Git. If CRLF makes unchanged files look modified, set `core.autocrlf=true` only for the review process through `GIT_CONFIG_*`; preserve files and Git configuration. Explicitly include new untracked implementation files when supported. Binary resources omitted from a service's text review require direct packaging/smoke evidence.
 
+### Backup and restore changes
+
+- For each new state file, decide whether it is part of a coherent recovery set, independent recoverable state, or rebuildable diagnostics. Document its backup and restore behavior in `ARCHITECTURE.md` before adding it to the recovery whitelist.
+- A new independent file must be skippable when missing, damaged, or unreadable. Keep the remaining valid recovery data available and tell the owner when a damaged or unreadable file was omitted. Preserve the original file and do not replace it with fabricated empty data. Exclude rebuildable diagnostics from recovery backups.
+- Validate coupled files as one set before restore publication. Reject an inconsistent set rather than mixing revisions. When adding a file, test successful capture and restore and the failure behavior of both entrypoints, including that an independent file cannot block recovery of the rest.
+
 ### Live Shikimori contract verification
 
 - Shikimori's public source repositories are archival evidence, not authority for the current site. When documentation is unclear or archived code may differ from production, verify the disputed point with the smallest bounded set of read-only requests to the live API.

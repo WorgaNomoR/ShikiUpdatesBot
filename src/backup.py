@@ -32,6 +32,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import BufferedInputFile
 
 import bot_achievement_catalog as bot_catalog
+import feedback_state as feedback
 from achievement_state import (
     ACHIEVEMENTS_FILE_NAME,
     parse_achievement_member,
@@ -135,6 +136,7 @@ _automatic_backup_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, a
 _IMPORT_ALLOWED_FILES: frozenset[str] = frozenset({
     "blocked_users.json", "facts.json", "subscribers.json", "stats_current.json",
     "update_state.json", "known_users.json", "user_alerts.json", "event_journal.json",
+    feedback.FILE_NAME,
     PROGRESS_FILE_NAME,
     ACHIEVEMENTS_FILE_NAME,
     BOT_ACHIEVEMENTS_FILE_NAME,
@@ -306,6 +308,7 @@ def _scan_backup_manifest(
 ) -> tuple[_BackupManifestMember, ...]:
     """Зафиксировать выбранный состав; диагностику отсеять до лимитов и чтения."""
     members: list[_BackupManifestMember] = []
+    required_count = 0
     exclude_preparation = False
     if (DATA_DIR / PROGRESS_FILE_NAME).is_file():
         try:
@@ -339,11 +342,20 @@ def _scan_backup_manifest(
                 restorable=restorable,
             )
         )
-        if len(members) > _BACKUP_ARCHIVE_MAX_MEMBERS:
+        required_count += name != feedback.FILE_NAME
+        if required_count > _BACKUP_ARCHIVE_MAX_MEMBERS:
             raise BackupLimitError(
                 f"в архиве больше {_BACKUP_ARCHIVE_MAX_MEMBERS} файлов"
             )
     return tuple(sorted(members, key=lambda member: member.name))
+
+
+def _validate_backup_total(total: int) -> None:
+    if total > _BACKUP_TOTAL_MAX_BYTES:
+        raise BackupLimitError(
+            "суммарный размер архива больше "
+            f"{_BACKUP_TOTAL_MAX_BYTES // (1024 * 1024)} МиБ"
+        )
 
 
 def _read_backup_members(
@@ -374,11 +386,7 @@ def _read_backup_members(
                         "восстанавливаемый файл больше "
                         f"{_BACKUP_RESTORABLE_MEMBER_MAX_BYTES // (1024 * 1024)} МиБ"
                     )
-                if total > _BACKUP_TOTAL_MAX_BYTES:
-                    raise BackupLimitError(
-                        "суммарный размер архива больше "
-                        f"{_BACKUP_TOTAL_MAX_BYTES // (1024 * 1024)} МиБ"
-                    )
+                _validate_backup_total(total)
                 buf.write(chunk)
         captured.append(_BackupMember(member.name, buf.getvalue()))
     return tuple(captured), total
@@ -500,7 +508,23 @@ def _active_history_members(cancelled: threading.Event, members: tuple) -> tuple
     return members
 
 
-async def _build_backup_zip(*, full_export: bool = False) -> tuple[bytes, int]:
+def _capture_feedback_member(
+    cancelled: threading.Event, member: _BackupManifestMember,
+) -> _BackupMember | None:
+    """Снять независимый файл откликов. При повреждении сохранить остальной набор."""
+    try:
+        captured, _ = _read_backup_members(cancelled, (member,), 0)
+        state = feedback.parse(captured[0].data, profile=SHIKI_USER, owner=OWNER_ID)
+        feedback.prune(state, int(time.time()))
+        return _BackupMember(member.name, feedback.serialize(state).encode("utf-8"))
+    except (OSError, BackupLimitError, feedback.FeedbackStateError) as exc:
+        log.warning("Бэкап: пропущены отклики подписчиков (%s).", type(exc).__name__)
+        return None
+
+
+async def _build_backup_zip(
+    *, full_export: bool = False, skipped_members: list[str] | None = None,
+) -> tuple[bytes, int]:
     """Снять согласованный набор восстановления либо полный экспорт."""
     cancelled = threading.Event()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shikibot-backup")
@@ -514,7 +538,7 @@ async def _build_backup_zip(*, full_export: bool = False) -> tuple[bytes, int]:
                 full_export,
             )
             restorable_manifest = tuple(
-                member for member in manifest if member.restorable
+                member for member in manifest if member.restorable and member.name != feedback.FILE_NAME
             )
             restorable_members, total = await _run_backup_worker(
                 executor,
@@ -526,6 +550,20 @@ async def _build_backup_zip(*, full_export: bool = False) -> tuple[bytes, int]:
             restorable_members = await _run_backup_worker(
                 executor, cancelled, _active_history_members, restorable_members,
             )
+            feedback_member = next((member for member in manifest if member.name == feedback.FILE_NAME), None)
+            if feedback_member is not None:
+                captured = await _run_backup_worker(
+                    executor, cancelled, _capture_feedback_member, feedback_member,
+                )
+                if captured is None:
+                    if skipped_members is not None:
+                        skipped_members.append(feedback.FILE_NAME)
+                else:
+                    if len(manifest) > _BACKUP_ARCHIVE_MAX_MEMBERS:
+                        raise BackupLimitError(f"в архиве больше {_BACKUP_ARCHIVE_MAX_MEMBERS} файлов")
+                    total += len(captured.data)
+                    _validate_backup_total(total)
+                    restorable_members += (captured,)
 
         _ensure_backup_generation(generation)
         export_manifest = tuple(
@@ -565,10 +603,9 @@ async def send_backup(bot: Bot, caption: str, *, full_export: bool = False) -> b
     BackupLimitError передаёт безопасную причину отказа в ручной интерфейс.
     """
     global _last_backup_sent_at
+    skipped_members: list[str] = []
     try:
-        data, generation = (
-            await _build_backup_zip(full_export=True) if full_export else await _build_backup_zip()
-        )
+        data, generation = await _build_backup_zip(full_export=full_export, skipped_members=skipped_members)
     except BackupLimitError as e:
         log.warning("send_backup: превышен лимит архива: %s", e)
         if full_export:
@@ -581,6 +618,8 @@ async def send_backup(bot: Bot, caption: str, *, full_export: bool = False) -> b
         log.error("send_backup: не удалось собрать архив: %s", e)
         return False
     filename = _backup_filename(full_export=full_export)
+    if feedback.FILE_NAME in skipped_members:
+        caption += "\n\n⚠️ Отклики подписчиков пропущены: файл повреждён или недоступен."
 
     async def _before_attempt():
         _ensure_backup_generation(generation)
@@ -858,16 +897,29 @@ def _publish_restore_files(pending: dict[str, str], *, remove: tuple[str, ...] =
             existed: dict[str, bool] = {}
 
             changes = {**pending, **{name: None for name in remove}}
-            for name, payload in changes.items():
+            for name, payload in tuple(changes.items()):
                 target = DATA_DIR / name
+                try:
+                    is_file = target.is_file()
+                    if name == feedback.FILE_NAME and not is_file and target.exists():
+                        raise OSError("feedback_target_not_regular")
+                    old_data = target.read_bytes() if is_file else None
+                except OSError as exc:
+                    if name != feedback.FILE_NAME:
+                        raise
+                    log.warning("Восстановление: недоступен локальный файл откликов (%s).", type(exc).__name__)
+                    del changes[name]
+                    continue
                 if payload is not None:
                     _atomic_write(new_root / name, payload)
-                existed[name] = target.is_file()
+                existed[name] = old_data is not None
                 if existed[name]:
                     original = old_root / name
                     original.parent.mkdir(parents=True, exist_ok=True)
-                    original.write_bytes(target.read_bytes())
+                    original.write_bytes(old_data)
 
+            if not changes:
+                raise ValueError("нет файлов, которые можно безопасно восстановить")
             published: list[str] = []
             try:
                 for name, payload in changes.items():
@@ -900,7 +952,7 @@ def _publish_restore_files(pending: dict[str, str], *, remove: tuple[str, ...] =
                 raise ValueError(
                     "не удалось применить архив; исходное состояние восстановлено"
                 ) from publish_error
-            return list(pending)
+            return [name for name, payload in changes.items() if payload is not None]
     except ValueError:
         raise
     except Exception as e:
@@ -917,6 +969,9 @@ def _validate_import_metadata(infos: list[zipfile.ZipInfo]) -> None:
     restorable_size = 0
     for info in infos:
         if info.is_dir() or not _is_allowed_import_member(info.filename):
+            continue
+        if info.filename == feedback.FILE_NAME:
+            # У откликов свой предел, а валидный снимок войдёт в общий лимит перед публикацией.
             continue
         if info.file_size > _IMPORT_MEMBER_MAX_BYTES:
             raise ValueError(
@@ -951,6 +1006,7 @@ async def restore_backup_zip(raw: bytes) -> dict:
     with zf:
         infos = zf.infolist()
         _validate_import_metadata(infos)
+        feedback_infos = [info for info in infos if info.filename == feedback.FILE_NAME and not info.is_dir()]
         for info in infos:
             name = info.filename
             if info.is_dir():
@@ -994,6 +1050,8 @@ async def restore_backup_zip(raw: bytes) -> dict:
                 ):
                     raise ValueError(f"Файл {name} в архиве повреждён; восстановление отменено") from None
                 pending[name] = compact_json(document)
+                continue
+            if name == feedback.FILE_NAME:
                 continue
             if name in {ACHIEVEMENTS_FILE_NAME, BOT_ACHIEVEMENTS_FILE_NAME}:
                 try:
@@ -1049,6 +1107,23 @@ async def restore_backup_zip(raw: bytes) -> dict:
                 continue
             pending[name] = payload
 
+        if feedback_infos:
+            try:
+                if len(feedback_infos) != 1:
+                    raise feedback.FeedbackStateError("duplicate_member")
+                info = feedback_infos[0]
+                if info.file_size > feedback.MAX_BYTES:
+                    raise feedback.FeedbackStateError("size")
+                document = feedback.parse(zf.read(info), profile=SHIKI_USER, owner=OWNER_ID)
+            except (
+                ValueError, OSError, RuntimeError, zipfile.BadZipFile,
+                NotImplementedError, EOFError, zlib.error, lzma.LZMAError,
+            ) as exc:
+                log.warning("Восстановление: пропущены отклики подписчиков (%s).", type(exc).__name__)
+                skipped.append(feedback.FILE_NAME)
+            else:
+                pending[feedback.FILE_NAME] = feedback.serialize(document)
+
     if not pending:
         raise ValueError("в архиве нет валидных файлов из белого списка")
     if (
@@ -1060,6 +1135,14 @@ async def restore_backup_zip(raw: bytes) -> dict:
         )
 
     async with restorable_state_transaction():
+        if feedback.FILE_NAME in pending:
+            document = feedback.parse(
+                pending[feedback.FILE_NAME].encode("utf-8"), profile=SHIKI_USER, owner=OWNER_ID,
+            )
+            now = int(time.time())
+            feedback.prune(document, now)
+            feedback.close_restored_inputs(document, now)
+            pending[feedback.FILE_NAME] = feedback.serialize(document)
         pending = _prepare_history_restore_candidate(pending)
         pending = _prepare_access_restore_candidate(pending)
         sizes = [json_publication_size(payload) for payload in pending.values()]
@@ -1071,6 +1154,8 @@ async def restore_backup_zip(raw: bytes) -> dict:
             else ()
         )
         restored = _publish_restore_files(pending, remove=remove)
+        if feedback.FILE_NAME in pending and feedback.FILE_NAME not in restored:
+            skipped.append(feedback.FILE_NAME)
         mark_restorable_state_restored()
         if restored_fact_document is not None:
             activate_restored_fact_bank(restored_fact_document)

@@ -15,11 +15,15 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 
-from config import log
+from config import (
+    OWNER_ID,
+    log,
+)
 from event_journal_schema import (
     EventJournalStateError,
     validate_recovery_set,
 )
+from feedback_delivery import prepare_keyboard
 from notification_outbox import (
     BACKOFF,
     DISPATCH_SECONDS,
@@ -32,10 +36,12 @@ from notification_outbox import (
     delivery_key,
     delivery_record,
     delivery_records,
+    event_plan,
     finish,
     possible_delivery,
     replace_recipients,
 )
+from source_history import event_at_seq
 from storage import (
     compact_event_journal,
     load_blocked_users,
@@ -198,6 +204,17 @@ async def _dispatch(bot):
             journal = save_notification_recipient(journal, seq, cid, recipient)
             lease = recipient
             payload = deepcopy(record["payload"])
+            if int(cid) > 0 and int(cid) != OWNER_ID:
+                source_seq = seq if isinstance(seq, int) else None
+                if record.get("kind") == "ordinary":
+                    plan = event_plan(journal, record["seq"])
+                    if plan is not None and len(plan["units"]) == 1:
+                        source_seq = record["events"][-1][0]
+                if source_seq is not None:
+                    source = event_at_seq(journal, source_seq)
+                    keyboard = prepare_keyboard(identity, source, recipient, int(cid), int(now))
+                    if keyboard is not None:
+                        payload["reply_markup"] = keyboard
 
         async def guard():
             async with restorable_state_transaction():

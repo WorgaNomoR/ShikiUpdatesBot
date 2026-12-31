@@ -139,6 +139,10 @@ from favourites import (
     _collect_favourites,
     build_favourites_messages,
 )
+from feedback_delivery import prepare_broadcast_keyboard
+from feedback_state import FILE_NAME as FEEDBACK_FILE_NAME
+from feedback_state import FeedbackStateError
+from handlers_feedback import cancel_feedback_input
 from healthcheck import (
     heartbeat,
     polling_started,
@@ -270,11 +274,13 @@ from storage import (
     add_blocked_user,
     compact_event_journal,
     downgrade_quarter_delivery,
+    feedback_enabled,
     list_blocked_users,
     load_achievement_state,
     load_blocked_users,
     load_bot_achievement_state,
     load_event_journal,
+    load_feedback_state,
     load_legacy_seen_ids,
     load_seen_favourites,
     load_seen_ids,
@@ -293,6 +299,7 @@ from storage import (
     restorable_restore_generation,
     restorable_state_transaction,
     save_event_journal,
+    save_feedback_state,
     save_seen_favourites,
     save_seen_ids,
     save_stats_all,
@@ -475,7 +482,9 @@ async def _safe_delete(bot: Bot, chat_id: int, message_id: int) -> None:
         log.debug("  _safe_delete: пропускаю %s (chat=%s msg=%s)", e, chat_id, message_id)
 
 
-async def _send_broadcast_message(bot: Bot, chat_id: int, data: dict) -> list[Message]:
+async def _send_broadcast_message(
+    bot: Bot, chat_id: int, data: dict, *, reply_markup: InlineKeyboardMarkup | None = None,
+) -> list[Message]:
     """Отправляет одно сообщение рассылки. Возвращает список фактически
     отправленных Message (стикер = 2 сообщения: шапка + стикер) — нужно,
     чтобы превью можно было целиком удалить по id."""
@@ -483,20 +492,21 @@ async def _send_broadcast_message(bot: Bot, chat_id: int, data: dict) -> list[Me
     user_text = data.get("user_text", "")
     file_id   = data.get("file_id")
     sent: list[Message] = []
+    controls = {"reply_markup": reply_markup} if reply_markup is not None else {}
 
     if msg_type == "text":
         body = f"\n<blockquote>{h(user_text)}</blockquote>" if user_text else ""
         sent.append(await bot.send_message(
-            chat_id=chat_id, text=f"{BROADCAST_HEADER}{body}", parse_mode=ParseMode.HTML,
+            chat_id=chat_id, text=f"{BROADCAST_HEADER}{body}", parse_mode=ParseMode.HTML, **controls,
         ))
 
     elif msg_type == "sticker":
         sent.append(await bot.send_message(chat_id=chat_id, text=BROADCAST_HEADER, parse_mode=ParseMode.HTML))
-        sent.append(await bot.send_sticker(chat_id=chat_id, sticker=file_id))
+        sent.append(await bot.send_sticker(chat_id=chat_id, sticker=file_id, **controls))
 
     else:
         caption = f"{BROADCAST_HEADER}\n\n{h(user_text)}" if user_text else BROADCAST_HEADER
-        common = dict(chat_id=chat_id, caption=caption, parse_mode=ParseMode.HTML)
+        common = dict(chat_id=chat_id, caption=caption, parse_mode=ParseMode.HTML, **controls)
         if msg_type == "photo":
             sent.append(await bot.send_photo(photo=file_id, show_caption_above_media=True, **common))
         elif msg_type == "video":
@@ -3433,6 +3443,8 @@ async def backup_receive(message: Message, state: FSMContext) -> None:
         lines.append("\n🚫 Список блокировок восстановлен.")
     if "facts.json" in restored:
         lines.append("\n💡 Дополнительный банк фактов восстановлен и активирован.")
+    if FEEDBACK_FILE_NAME in skipped:
+        lines.append("\n⚠️ Отклики подписчиков пропущены. Не удалось прочитать их файл.")
     if skipped:
         lines.append(f"\n⏭️ Пропущено (вне белого списка/битые): {len(skipped)}")
     await _safe_delete(message.bot, message.chat.id, message.message_id)
@@ -4345,7 +4357,8 @@ async def _discard_active_flow_for_menu(
     message: Message,
     state: FSMContext | None,
 ) -> None:
-    """Отменить прежний process-local flow и убрать известные control messages."""
+    """Отменить прежний flow и убрать известные служебные сообщения."""
+    await cancel_feedback_input(message)
     if state is None:
         return
     data = await state.get_data()
@@ -5198,10 +5211,40 @@ async def main_menu_cb(callback: CallbackQuery, state: FSMContext) -> None:
                 screen="owner:broadcast",
             )
             return
+        if action == "menu:owner:feedback":
+            try:
+                enabled = feedback_enabled()
+            except FeedbackStateError:
+                await callback.answer("Настройка откликов временно недоступна.", show_alert=True)
+                return
+            await _edit_main_menu(
+                callback, state, main_menu.owner_feedback_view(enabled), screen="owner:feedback",
+            )
+            return
         if action == "menu:owner:users":
             bot, chat_id = await _finish_main_menu(callback, state)
             await deliver_user_directory(bot, chat_id)
             return
+    if screen == "owner:feedback":
+        if action == "menu:owner":
+            await _edit_main_menu(callback, state, main_menu.owner_view(), screen="owner")
+            return
+        if action in {"menu:owner:feedback:on", "menu:owner:feedback:off"}:
+            enabled = action.endswith(":on")
+            try:
+                async with restorable_state_transaction():
+                    feedback_settings = load_feedback_state()
+                    if feedback_settings["enabled"] != enabled:
+                        feedback_settings["enabled"] = enabled
+                        save_feedback_state(feedback_settings)
+            except FeedbackStateError:
+                await callback.answer("Не удалось изменить настройку откликов.", show_alert=True)
+                return
+            await _edit_main_menu(
+                callback, state, main_menu.owner_feedback_view(enabled), screen="owner:feedback",
+            )
+            return
+
     if screen == "owner:backup":
         if action == "menu:owner":
             await _edit_main_menu(
@@ -5599,6 +5642,8 @@ async def cmd_broadcast(message: Message, state: FSMContext) -> None:
 
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
     """Отменить текущую операцию (работает в любом FSM-состоянии)."""
+    if await cancel_feedback_input(message):
+        return
     if await state.get_state() is None:
         await message.answer("🤷 Нечего отменять.")
         return
@@ -5658,7 +5703,7 @@ async def broadcast_receive(message: Message, state: FSMContext) -> None:
         return
 
     fsm = await state.get_data()
-    await state.update_data(**data)
+    await state.update_data(**data, feedback_id=uuid4().hex)
     await state.set_state(BroadcastStates.waiting_confirm)
 
     # Чистим служебное: промпт бота и само сообщение владельца
@@ -5702,10 +5747,12 @@ async def broadcast_confirm_cb(callback: CallbackQuery, state: FSMContext) -> No
     await callback.answer("Отправляю...")
     sent, failed = 0, 0
     to_remove: list[int] = []
+    feedback_id = data.get("feedback_id") or uuid4().hex
 
     for cid, name in subs.items():
         try:
-            await _send_broadcast_message(bot, cid, data)
+            keyboard = await prepare_broadcast_keyboard(feedback_id, cid)
+            await _send_broadcast_message(bot, cid, data, reply_markup=keyboard)
             sent += 1
             log.info("  broadcast → %s (chat_id=%d)", name, cid)
         except Exception as e:

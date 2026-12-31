@@ -46,6 +46,7 @@ def _fast_boot(monkeypatch):
 def _isolated_history_state(tmp_path, monkeypatch):
     """Новые авторитетные файлы не должны переходить между тестами."""
     monkeypatch.setattr("storage.EVENT_JOURNAL_FILE", tmp_path / "event_journal.json")
+    monkeypatch.setattr("storage.FEEDBACK_FILE", tmp_path / "subscriber_feedback.json")
     monkeypatch.setattr("storage.SEEN_IDS_FILE", tmp_path / "seen_ids.json")
     monkeypatch.setattr("storage.STATS_CURRENT_FILE", tmp_path / "stats_current.json")
     monkeypatch.setattr("storage.ACHIEVEMENTS_FILE", tmp_path / "achievements.json")
@@ -99,6 +100,7 @@ def backup_env(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "STATS_CURRENT_FILE", data / "stats_current.json")
     monkeypatch.setattr(storage, "STATS_ALL_FILE", data / "stats_all.json")
     monkeypatch.setattr(storage, "SEEN_IDS_FILE", data / "seen_ids.json")
+    monkeypatch.setattr(storage, "FEEDBACK_FILE", data / "subscriber_feedback.json")
     monkeypatch.setattr(storage, "EVENT_JOURNAL_FILE", data / "event_journal.json")
     monkeypatch.setattr(storage, "ACHIEVEMENTS_FILE", data / "achievements.json")
     monkeypatch.setattr(storage, "BOT_ACHIEVEMENTS_FILE", data / "bot_achievements.json")

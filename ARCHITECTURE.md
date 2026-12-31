@@ -25,6 +25,7 @@ Read [AGENTS.md](AGENTS.md) for collaboration, verification, and delivery rules.
     - [Bot-owned achievements](#bot-owned-achievements)
     - [Durable history ingestion and processing](#durable-history-ingestion-and-processing)
     - [Durable journal notification delivery](#durable-journal-notification-delivery)
+    - [Subscriber feedback](#subscriber-feedback)
     - [Durable catch-up digest](#durable-catch-up-digest)
     - [Safe retention and capacity](#safe-retention-and-capacity)
     - [Supported state formats and migration](#supported-state-formats-and-migration)
@@ -67,6 +68,7 @@ Project imports form an acyclic graph. Keep orchestration above reusable domain,
 | [notification_outbox.py](src/notification_outbox.py) | Pure versioned recipient obligations, frozen digest plans, terminal summaries, completed-prefix retention, membership validation, retry/expiry transitions and capacity reserve; uses `source_history` and `catchup_digest`, with no runtime imports. |
 | [catchup_digest.py](src/catchup_digest.py) | Pure lossless ordinary-HTML digest rendering, safe HTML/UTF-16 validation and continuation; uses only `report_model` helpers and stdlib. |
 | [notification_delivery.py](src/notification_delivery.py) | Independent bounded journal-notification consumer over storage and Telegram outcomes; owns durable per-recipient attempts/acknowledgements. |
+| [feedback_state.py](src/feedback_state.py), [feedback_delivery.py](src/feedback_delivery.py), [handlers_feedback.py](src/handlers_feedback.py) | Bounded feedback format and authenticated personal controls; owner summary consumer; Telegram reaction, reply and comment-list entrypoints. |
 | [achievement_state.py](src/achievement_state.py), [achievement_messages.py](src/achievement_messages.py), [achievement_metadata.py](src/achievement_metadata.py) | Pure strict source/state/import schemas, monotonic earned-level deduplication and frozen owner plans; safe ordinary presentation and an optional exact-tier profile-page label/issuance-criterion parser. Uses outbox policy helpers and HTML boundaries, with no runtime imports. |
 | [achievement_plans.py](src/achievement_plans.py) | Shared strict frozen owner-plan/attempt schema, bounded JSON and capacity reserve; no award catalog or runtime imports. |
 | [achievement_delivery.py](src/achievement_delivery.py) | Shikimori source capture and shared bounded owner-plan consumer over storage/Telegram; source profile guards remain independent. |
@@ -216,6 +218,7 @@ Persistent JSON state lives under `DATA_DIR`; the complete file inventory is in 
 |---|---|
 | `event_journal.json` | Strict history ingestion authority, silent baseline, immutable admitted events and separate unfinished acquisition; accepted exact IDs/seq and source facts survive completed-payload compaction; activated history binds separate progress. See the [format reference](#supported-state-formats-and-migration). |
 | `notification_progress.json` | Activated progress v1: logical processed checkpoint and complete frozen outbox, enqueue/completion boundaries, recipient attempts and terminal outcomes. Bound to physical history identity/profile/lineage. |
+| `subscriber_feedback.json` | Global acceptance setting, seven-day subscriber feedback, owner summary progress and reply bindings. Bound to configured profile and owner. |
 | `achievements.json` | Separate achievement v1/v2 authority: configured profile/numeric user/owner binding, initialized baseline, latest complete source rows, highest earned level per family and frozen pending owner plans. Independent of history and quarters. |
 | `seen_ids.json`, `seen_favourites.json` | Export-only journal ID projection; separate favourites baseline/deduplication. Both excluded from restore. |
 | `bot_achievements.json` | Shared bot-achievement v2 authority: configured-profile/owner binding, UUID, independent family initialization/current values/checkpoints, retained ordinal levels and one frozen owner queue. Independent of source achievements, history and quarters. |
@@ -267,7 +270,7 @@ Only `/start` is advertised; historical commands and inline handlers remain hidd
 
 `main.py` sets `FSMStrategy.USER_IN_CHAT`. Process-local menus bind initiator, chat and control-message ID; the main menu additionally binds current screen/origin and expected subscription target. Every transition validates those bindings and allowed screen; stale, forged, missing or `InaccessibleMessage` controls fail before progress, state change or report work. Back targets the immediate parent; root Close clears state. Restart/expiry requires a new menu. All `menu:*` callbacks are registration-neutral; each owner callback independently requires owner plus private chat, as do its rendered buttons.
 
-`main_menu.py` retains complete fallback text for every allowlisted versioned JPEG. The Statistics category chooser and combined screens use `assets/main-menu/stats-v1.jpg` without a photo caption. Individual period and format screens reuse the packaged Anime/Manga/Ranobe artwork keyed by `lists:<category>` without a photo caption. Missing/empty artwork opens text; rejected media invalidates its process-local `file_id`. Initial rejection falls back to text; rejected photo-to-photo navigation replaces the control with text, rebinds its ID, then removes the obsolete photo. Ambiguous transport failures do not send an alternative. Text sessions stay text-only, and owner prompts edit their current caption/text rather than creating another FSM implementation.
+`main_menu.py` retains complete fallback text for every allowlisted versioned JPEG. The Statistics category chooser and combined screens use `assets/main-menu/stats-v1.jpg` without a photo caption. Individual period and format screens reuse the packaged Anime/Manga/Ranobe artwork keyed by `lists:<category>` without a photo caption. Both states of the owner feedback screen use `assets/main-menu/owner-feedback-v1.jpg` with a status caption. Missing/empty artwork opens text; rejected media invalidates its process-local `file_id`. Initial rejection falls back to text; rejected photo-to-photo navigation replaces the control with text, rebinds its ID, then removes the obsolete photo. Ambiguous transport failures do not send an alternative. Text sessions stay text-only, and owner prompts edit their current caption/text rather than creating another FSM implementation.
 
 Terminal reports/documents/results clear state before best-effort removal of control and `/start` anchor, then delegate existing use-cases. Cleared state makes replay inert; cleanup failure cannot suppress the selected action. Lists retain the control for their shared progress lifecycle below. Owner tools reuse picker, broadcast, directory, fact-bank and backup flows; information-card refresh already serves the hidden `/version` operation. The hidden `/stats` command opens the same session-bound statistics screen, without reading subscriptions. The top-level achievements button and hidden `/achievs` directly deliver one combined report without an intermediate submenu. All unified submenus offer Back to the parent; only home offers Close. `/stats all` retains its direct report path; the old `stats:*` callbacks and registry remain compatible entrypoints for the former report controls.
 
@@ -692,6 +695,77 @@ Activated progress publications never rewrite retained history. Validated histor
 
 Evidence: [outbox transitions/reserve](tests/test_notification_outbox.py), [recipient delivery](tests/test_notification_delivery.py), [cache/publication](tests/test_storage.py), [coherent capture/import](tests/test_backup.py).
 
+### Subscriber feedback
+
+Eligible standalone history messages in personal subscriber chats receive buttons at dispatch.
+An ordinary single-unit plan may use its final source event, including a coalesced completion.
+Digests and split ordinary units carry no controls. The transport adds markup to a private copy
+of the frozen payload. The event key combines journal identity with the original Shikimori history ID,
+so replay after restore preserves the key even when the local sequence changes. New keys use a distinct
+namespace from earlier test builds that used the local sequence. Earlier controls still address
+their original summaries until expiry. Before Telegram dispatch, the bounded title/kind/score
+are published independently of journal compaction.
+Broadcast confirmation reuses a UUID captured at preview, with one summary per broadcast.
+Broadcast feedback keeps no source text or caption in its subject.
+The preview, owner, groups and channels carry no feedback controls. A two-message sticker
+broadcast puts the keyboard on the sticker. A local feedback capacity or read/write failure
+leaves the source notification or broadcast deliverable.
+
+The private owner menu controls a single persisted acceptance setting, enabled by default.
+Disabling it suppresses new keyboards and rejects new reactions and comments from existing
+controls. Already accepted responses, prompt cancellation, summary delivery and owner reads
+remain available. The feedback backup member carries this setting.
+
+The signed controls bind event, personal subscriber and current membership token, with the
+seven-day window anchored to the first possible dispatch for that recipient. Proven rejection
+does not start the window, while a lost response conservatively uses the earliest possibly
+accepted attempt. Duplicate delivery from the same outbox lease keeps this bound. Restoring an
+older outbox can replay work whose later delivery evidence was outside that snapshot.
+Only bot-authored private controls and input from a matching live subscription are accepted.
+Explicit set and remove actions make retries of the same button idempotent. One durable
+invitation per subscriber accepts an ordinary private message of up to 1,000 characters.
+Per-message keyboard edits serialize and read the current selection before sending.
+Telegram callback acknowledgement is best-effort. An expired acknowledgement leaves
+accepted actions free to update the keyboard, open or close input, or display comments.
+The explicit comment click records the Telegram update ID and input deadline before sending
+the invitation. Concurrent text waits for the send to settle and must follow the click and
+any confirmed prompt ID. An uncertain send preserves that bounded authorization. A confirmed
+rejection closes it. A newer invitation supersedes earlier input, and cancellation binds to
+the request or to the message ID for older prompts. Stored invitations from versions without
+an input deadline can be reopened. Comment pages pack at most three complete HTML rows by visible UTF-16 length,
+including the profile links, copyable IDs, quoted comment text, title and pagination.
+
+A reaction starts a silent wait of up to 60 seconds. Opening the reply prompt before that deadline
+extends the wait to at most 15 minutes. Both waits end at least 25 seconds before the seven-day
+expiry, leaving a delivery window for feedback accepted near the end. A confirmed rejection
+of the invitation restores the previous deadline for that response. The invitation's Cancel
+button clears only its matching prompt, removes it from the chat and releases the saved
+reaction for delivery. Opening a fresh invitation later can update an existing summary. The independent single consumer publishes an attempt before Telegram and
+acknowledges against the restore generation and target lease after it. Later reactions and
+comments coalesce into edits. Only the owner can open the private paginated view. Removing
+the final response updates a known summary to empty. If Telegram confirms the summary is
+missing, clear its address and schedule a replacement for any remaining responses.
+Other confirmed rejections preserve the delivery deadline of a newer revision queued
+during the attempt.
+RetryAfter delays the consumer. The attempt records the revision it tried to deliver.
+After the final retry fails, a newer revision renews the budget when the stored backoff
+ends. An older state without an attempt revision binds its current budget to the revision
+before the next change. A lost initial send response can cause a repeat before a summary
+address is confirmed.
+
+The optional v1 JSON member admits new content up to 3 MiB and reserves progress within a 4 MiB cap.
+Both backup modes filter expired feedback and warn the owner if an unreadable or damaged feedback
+file is omitted. Restore validates the same profile/owner-bound format, filters expired rows under
+the state transaction, and releases archived comment prompts for delivery. Accepted text and absolute
+expiry remain intact. Missing or invalid archived feedback preserves local feedback, and an invalid
+member is reported as skipped. If the local feedback file cannot be snapshotted for rollback,
+restore skips its replacement and publishes the remaining candidate. Already delivered archives
+are snapshots.
+Feedback maintenance and delivery run independently of Shikimori polling.
+
+Evidence: [state and archive tests](tests/test_feedback_state.py), [summary delivery tests](tests/test_feedback_delivery.py),
+[Telegram flow tests](tests/test_handlers_feedback.py), [source message tests](tests/test_notification_delivery.py).
+
 ### Durable catch-up digest
 
 One complete newly admitted batch first examines adjacent original records, then filters notifications. A qualifying pair starts with normalized `planned` and ends with `watching`, `completed`, `dropped`, `on_hold` or `rewatching`, identically for anime, manga and ranobe. It requires nonempty matching `(media, target_id)`, two notifying events, aware source times no later than their own observations, and `0 <= second - first <= 2 seconds` at full datetime precision, without truncation or rounding. Any intervening record breaks adjacency; longer status chains never collapse recursively. Normalized `planned` keeps its existing addition/planning meaning, without reparsing descriptions or adding a raw-addition discriminator. The pair uses the second event's existing ordinary message as one presentation entry while both exact IDs/seq and independent statistical deltas remain. This is a presentation heuristic, not a Shikimori operation identifier; sufficiently fast separate manual actions may also combine. Different batches, already enqueued work, frozen plans and legacy possible broadcasts never regroup.
@@ -960,13 +1034,13 @@ Evidence: [plan/strict-state tests](tests/test_storage.py), [quarter recovery te
 
 ### Capture, limits and cancellation
 
-`_build_backup_zip` and `send_backup` default to the existing restore whitelist: policy/identity/subscriber/fact/update/journal/current-quarter state and every supported quarter snapshot. All automatic callers (subscription, weekly, quarter and shutdown) use that default. Owner `/backup` and the unified menu offer this recovery operation plus an explicit `full_export=True` operation; import is shared. The exact whitelist remains in [backup.py](src/backup.py) and [README](README.md#бэкап-и-восстановление).
+`_build_backup_zip` and `send_backup` default to the existing restore whitelist: policy/identity/subscriber/feedback/fact/update/journal/current-quarter state and every supported quarter snapshot. All automatic callers (subscription, weekly, quarter and shutdown) use that default. Owner `/backup` and the unified menu offer this recovery operation plus an explicit `full_export=True` operation; import is shared. The exact whitelist remains in [backup.py](src/backup.py) and [README](README.md#бэкап-и-восстановление).
 
 Direct `/backup` commands, callbacks and import uploads independently enforce owner plus private chat before archive work, FSM access or menu mutation; missing/inaccessible callback messages are rejected. Recovery callbacks delegate to the same guarded export flow.
 
-Full export covers the existing `DATA_DIR` composition, including rebuildable `stats_all` (with comments), `seen_ids`, `seen_favourites` and other diagnostic files. Both modes retain temporary-write, `.restore-*.tmp` descendant and unactivated progress-preparation exclusions; logs live outside `DATA_DIR`. Recovery manifest selection filters diagnostics before file counting, metadata checks and content reads. Their size, unreadability or member count cannot consume recovery budgets. Full export captures actual raw bytes without JSON normalization or cache regeneration, and rejects the whole archive on limits rather than dropping included members. `BackupLimitError` carries only a fixed safe resource reason to the manual full-export flow; automatic backup failure remains `False` without acknowledgement. Separate filenames identify backup/export composition. History authority remains in the restorable journal; a later successful sync rebuilds current lists.
+Full export covers the existing `DATA_DIR` composition, including rebuildable `stats_all` (with comments), `seen_ids`, `seen_favourites` and other diagnostic files. Both modes retain temporary-write, `.restore-*.tmp` descendant and unactivated progress-preparation exclusions; logs live outside `DATA_DIR`. Recovery manifest selection filters diagnostics before file counting, metadata checks and content reads. Their size, unreadability or member count cannot consume recovery budgets. Full export captures original bytes for diagnostics and other unchanged members. Both modes filter expired feedback from the captured feedback member. An exceeded archive limit rejects the whole archive. `BackupLimitError` carries only a fixed safe resource reason to the manual full-export flow; automatic backup failure remains `False` without acknowledgement. Separate filenames identify backup/export composition. History authority remains in the restorable journal; a later successful sync rebuilds current lists.
 
-Both operations freeze one sorted manifest and capture restorable members as immutable bytes under `restorable_state_transaction`. One dedicated single-worker executor performs manifest traversal and bounded chunk reads, keeping the event loop schedulable while restorable writers wait. Later-created files are outside that manifest. After release, full export reads diagnostic members with the same worker; recovery has none. Both compress only captured bytes. Diagnostics have no cross-file coherence promise; compression, Telegram attempts and sleeps never hold the state lock.
+Both operations freeze one sorted manifest and capture restorable members as immutable bytes under `restorable_state_transaction`. One dedicated single-worker executor performs manifest traversal and bounded chunk reads, keeping the event loop schedulable while restorable writers wait. Later-created files are outside that manifest. Feedback is an independent optional member and is read and validated separately before charging its bytes to the archive. A damaged or unreadable feedback member is omitted from both modes with a warning in the delivery caption. After release, full export reads diagnostic members with the same worker; recovery has none. Both compress only captured bytes. Diagnostics have no cross-file coherence promise; compression, Telegram attempts and sleeps never hold the state lock.
 
 | Boundary (inclusive) | Recovery / full export | Import |
 |---|---|---|
@@ -979,7 +1053,7 @@ These fixed constants bound memory in every runtime mode. Manifest/read/compress
 
 ### Restore publication
 
-Import validates a complete candidate before publishing. Invalid facts/registry/alerts/history/progress reject it, as do current-quarter period/plan/projection validation errors and modern subscriber schedule/membership errors. Legacy subscriber/update schemas remain compatible. Other safely skippable invalid/unsupported members retain their existing rules. An invalid archived block-list rejects subscriber replacement; without that replacement, it can be skipped. Path/size/schema checks remain in the importer. Reconcile candidate/current subscribers against candidate/current block-list; an old archive must never resubscribe a blocked user.
+Import validates a complete candidate before publishing. Invalid facts/registry/alerts/history/progress reject it, as do current-quarter period/plan/projection validation errors and modern subscriber schedule/membership errors. A damaged optional feedback member is skipped, and valid feedback is published with archived input prompts closed. Legacy subscriber/update schemas remain compatible. Other safely skippable invalid/unsupported members retain their existing rules. An invalid archived block-list rejects subscriber replacement; without that replacement, it can be skipped. Path/size/schema checks remain in the importer. Reconcile candidate/current subscribers against candidate/current block-list; an old archive must never resubscribe a blocked user.
 
 All supported history/progress/outbox/notification-plan versions in the [format reference](#supported-state-formats-and-migration), including unfinished acquisition and complete prepared plans, use the same bounded strict parsers as disk reads. Coherent export captures admitted/staged history and activated progress under one transaction; legacy quarter imports preserve them. A journal member requires matching valid `stats_current` in that candidate and validated identity/cursors; malformed or incomplete recovery sets reject the entire import before publication. A bound quarter without its journal is also an incomplete new recovery archive. Legacy quarter archives without a journal/projection remain compatible and never delete/replace the local journal: their quarter receives an explicit `baseline_seq = applied_seq = local processed_seq`. Completed history is not reprojected; unfinished journal work survives and is projected into its source quarter on its next attempt. Event-time projections/revisions and v3 plans round-trip in the same current-quarter member; a mismatched journal prefix, revision binding or oversized future acknowledgement rejects the whole candidate before publication. An unrelated archive leaves the journal/quarter untouched. Restoring an older complete recovery set can roll progress back and replay notifications; callers reload journal authority instead of trusting old in-memory seen sets.
 

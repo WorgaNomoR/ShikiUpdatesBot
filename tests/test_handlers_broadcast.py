@@ -332,3 +332,60 @@ async def test_cmd_cancel_in_content_cleans_prompt_only():
     msg.bot.delete_message.assert_any_await(123, 11)
     msg.bot.delete_message.assert_any_await(123, 20)
     assert msg.bot.delete_message.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_broadcast_uses_one_feedback_event_for_personal_subscribers(backup_env, monkeypatch, enabled):
+    import feedback_state
+    import storage
+
+    clock = 1_800_000_000
+    monkeypatch.setattr("feedback_delivery.time.time", lambda: clock)
+    monkeypatch.setattr("handlers.asyncio.sleep", AsyncMock())
+    storage.save_subscribers({101: "first", 102: "second", -103: "group"})
+    settings = storage.load_feedback_state()
+    settings["enabled"] = enabled
+    storage.save_feedback_state(settings)
+    memberships = storage.notification_memberships()
+    callback = _make_callback()
+    callback.from_user.id = handlers.OWNER_ID
+    key = "a" * 32
+    state = _make_state({"msg_type": "text", "user_text": "Рецензия на Фрирен\nТекст", "feedback_id": key})
+
+    await handlers.broadcast_confirm_cb(callback, state)
+
+    calls = {
+        call.kwargs["chat_id"]: call.kwargs
+        for call in callback.message.bot.send_message.await_args_list
+    }
+    assert set(calls) == {101, 102, -103}
+    assert "reply_markup" not in calls[-103]
+    for recipient in (101, 102):
+        if enabled:
+            markup = calls[recipient]["reply_markup"]
+            token = markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
+            assert feedback_state.read_token(token, memberships[recipient], recipient, clock) == (
+                key, clock + feedback_state.WINDOW,
+            )
+        else:
+            assert "reply_markup" not in calls[recipient]
+
+    events = storage.load_feedback_state()["events"]
+    if enabled:
+        assert list(events) == [key] and events[key]["title"] == "Рассылка"
+    else:
+        assert not events
+
+
+@pytest.mark.asyncio
+async def test_sticker_broadcast_places_controls_under_content():
+    bot = AsyncMock()
+    markup = handlers.InlineKeyboardMarkup(inline_keyboard=[[
+        handlers.InlineKeyboardButton(text="🔥", callback_data="feedback:test"),
+    ]])
+    await handlers._send_broadcast_message(
+        bot, 123, {"msg_type": "sticker", "file_id": "f"}, reply_markup=markup,
+    )
+    assert "reply_markup" not in bot.send_message.await_args.kwargs
+    bot.send_sticker.assert_awaited_once_with(chat_id=123, sticker="f", reply_markup=markup)

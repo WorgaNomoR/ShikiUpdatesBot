@@ -24,11 +24,12 @@ RUN set -eu; \
         lists-ranobe-v1.jpg \
         owner-v1.jpg \
         owner-backup-v1.jpg \
-        owner-broadcast-v1.jpg; \
+        owner-broadcast-v1.jpg \
+        owner-feedback-v1.jpg; \
     do \
         test -f "/app/assets/main-menu/$asset"; \
     done; \
-    test "$(find /app/assets/main-menu -maxdepth 1 -type f -name '*.jpg' | wc -l)" -eq 11
+    test "$(find /app/assets/main-menu -maxdepth 1 -type f -name '*.jpg' | wc -l)" -eq 12
 RUN test -f /app/examples/facts.json
 RUN test -f /app/assets/taste-card/OFL.txt
 RUN test -f /app/assets/taste-card/Pillow-LICENSE.txt
