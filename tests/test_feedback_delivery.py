@@ -71,6 +71,27 @@ def test_feedback_identity_survives_replay_without_reusing_a_journal_position():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "label"), [
+    ("planned", "Добавление в планы"),
+    ("watching", "Начало просмотра или чтения"),
+])
+async def test_planned_and_started_feedback_delivers_labelled_summary(kind, label):
+    event = _event()
+    ready = event["due"]
+    event.update(kind=kind, score=None, responses={"9": _row(ready)})
+    state = storage.load_feedback_state()
+    state["events"][KEY] = event
+    storage.save_feedback_state(state)
+    bot = AsyncMock()
+    bot.send_message.return_value = SimpleNamespace(message_id=185)
+
+    await delivery.deliver_summary(bot, now=ready)
+
+    bot.send_message.assert_awaited_once()
+    assert f"\n{label}\n\n🔥 1" in bot.send_message.await_args.args[1]
+
+
+@pytest.mark.asyncio
 async def test_multiple_subscribers_one_summary_and_late_comment_edit():
     event = _event()
     ready = event["due"]

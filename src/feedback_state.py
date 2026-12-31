@@ -25,6 +25,8 @@ TITLE_LIMIT = 200
 NAME_LIMIT = 100
 REACTIONS = ("🔥", "🤨", "👎")
 EVENT_LABELS = {
+    "planned": "Добавление в планы",
+    "watching": "Начало просмотра или чтения",
     "completed": "Завершение",
     "dropped": "Брошено",
     "score_set": "Оценка",

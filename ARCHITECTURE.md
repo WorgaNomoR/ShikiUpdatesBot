@@ -697,8 +697,9 @@ Evidence: [outbox transitions/reserve](tests/test_notification_outbox.py), [reci
 
 ### Subscriber feedback
 
-Eligible standalone history messages in personal subscriber chats receive buttons at dispatch.
-An ordinary single-unit plan may use its final source event, including a coalesced completion.
+Standalone history messages in personal subscriber chats receive buttons at dispatch for
+`planned`, `watching`, `completed`, `dropped`, `score_set` and `score_changed`.
+An ordinary single-unit plan uses its final source event, including a coalesced start or completion.
 Digests and split ordinary units carry no controls. The transport adds markup to a private copy
 of the frozen payload. The event key combines journal identity with the original Shikimori history ID,
 so replay after restore preserves the key even when the local sequence changes. New keys use a distinct
@@ -754,6 +755,7 @@ before the next change. A lost initial send response can cause a repeat before a
 address is confirmed.
 
 The optional v1 JSON member admits new content up to 3 MiB and reserves progress within a 4 MiB cap.
+Feedback containing `planned` or `watching` subjects requires v1.24.1 or later.
 Both backup modes filter expired feedback and warn the owner if an unreadable or damaged feedback
 file is omitted. Restore validates the same profile/owner-bound format, filters expired rows under
 the state transaction, and releases archived comment prompts for delivery. Accepted text and absolute

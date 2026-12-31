@@ -1323,14 +1323,26 @@ async def test_split_coalesced_status_keeps_both_ids_owed_until_every_part_finis
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("coalesced", [False, True])
+@pytest.mark.parametrize(("kind", "coalesced"), [
+    ("completed", False),
+    ("completed", True),
+    ("planned", False),
+    ("watching", False),
+    ("watching", True),
+])
 async def test_standalone_feedback_controls_bind_source_recipient_and_first_possible_attempt(
-    outbox_env, journal_factory, coalescing_journal_factory, coalesced,
+    outbox_env, journal_factory, coalescing_journal_factory, kind, coalesced,
 ):
-    if coalesced:
-        await _enqueue(coalescing_journal_factory, count=2, digest=True)
-    else:
-        await _enqueue(journal_factory, count=1)
+    def factory(count):
+        if coalesced:
+            journal = coalescing_journal_factory(count=count, status=kind)
+        else:
+            journal = journal_factory(count=count)
+        if kind != "completed":
+            journal["events"][-1].update(event_type=kind, score=None)
+        return journal
+
+    await _enqueue(factory, count=2 if coalesced else 1, digest=coalesced)
     cutoff = int(outbox_env[0]) + feedback_state.WINDOW
 
     bot = AsyncMock()
@@ -1341,6 +1353,7 @@ async def test_standalone_feedback_controls_bind_source_recipient_and_first_poss
 
     bot.send_message.side_effect = send
     await delivery.dispatch_notifications(bot)
+    assert bot.send_message.await_count == 3
     first_calls = {call.kwargs["chat_id"]: call.kwargs for call in bot.send_message.await_args_list}
     assert "reply_markup" not in first_calls[-100]
     assert "reply_markup" in first_calls[20]
