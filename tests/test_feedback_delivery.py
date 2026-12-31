@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram.exceptions import (
     TelegramBadRequest,
+    TelegramNetworkError,
     TelegramRetryAfter,
 )
 from aiogram.methods import (
@@ -121,6 +122,58 @@ async def test_last_attempt_reuses_the_longest_backoff():
 
     await delivery.deliver_summary(SimpleNamespace(send_message=send), now=now)
     assert storage.load_feedback_state()["events"][KEY]["message"] == 321
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_comment, legacy_state", [(True, False), (False, False), (True, True)])
+async def test_exhausted_summary_retries_only_after_a_change_and_its_backoff(new_comment, legacy_state):
+    event = _event()
+    now = event["due"]
+    event.update(message=185, attempts=delivery.MAX_ATTEMPTS - 1)
+    event["responses"]["9"] = _row(now)
+    state = storage.load_feedback_state()
+    state["events"][KEY] = event
+    storage.save_feedback_state(state)
+
+    bot = AsyncMock()
+    bot.edit_message_text.side_effect = TelegramNetworkError(
+        method=EditMessageText(chat_id=9, message_id=185, text="x"), message="connection lost",
+    )
+    await delivery.deliver_summary(bot, now=now)
+    state = storage.load_feedback_state()
+    event = state["events"][KEY]
+    deadline = event["due"]
+    assert deadline == now + delivery.BACKOFF[-1]
+    if legacy_state:
+        del event["attempt_revision"]
+        storage.save_feedback_state(state)
+        state = storage.load_feedback_state()
+        event = state["events"][KEY]
+    if new_comment:
+        event["responses"]["9"]["text"] = "Новый комментарий"
+        feedback.mark_changed(event, now + 1)
+        storage.save_feedback_state(state)
+        assert storage.load_feedback_state()["events"][KEY]["due"] == deadline
+
+    async def edit(*args, **kwargs):
+        persisted = storage.load_feedback_state()["events"][KEY]
+        assert persisted["attempts"] == 1
+        assert persisted["attempt_revision"] == event["revision"]
+
+    bot.edit_message_text.side_effect = edit
+    await delivery.deliver_summary(bot, now=deadline - 1)
+    bot.edit_message_text.assert_awaited_once()
+    await delivery.deliver_summary(bot, now=deadline)
+
+    if new_comment:
+        assert bot.edit_message_text.await_count == 2
+        markup = bot.edit_message_text.await_args.kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].text == "💬 Комментарии · 1"
+    else:
+        bot.edit_message_text.assert_awaited_once()
+    event = storage.load_feedback_state()["events"][KEY]
+    assert event["due"] is None
+    assert event["attempts"] == 0
 
 
 @pytest.mark.asyncio

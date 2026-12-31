@@ -153,7 +153,7 @@ def parse(raw: bytes, *, profile: str, owner: int) -> dict:
             if (
                 not _hex(key)
                 or not isinstance(event, dict)
-                or set(event) != {
+                or set(event) - {"attempt_revision"} != {
                     "title", "kind", "score", "until", "message", "due",
                     "attempts", "uncertain", "revision", "responses",
                 }
@@ -168,6 +168,7 @@ def parse(raw: bytes, *, profile: str, owner: int) -> dict:
                 or type(event["uncertain"]) is not bool
                 or event["message"] is not None and event["uncertain"]
                 or not _number(event["revision"])
+                or not _number(event.get("attempt_revision", event["revision"]), 0, event["revision"])
                 or not isinstance(event["responses"], dict)
                 or not all(_check_response(cid, row, event["until"]) for cid, row in event["responses"].items())
             ):
@@ -204,6 +205,9 @@ def prune(state: dict, now: int) -> bool:
 
 def mark_changed(event: dict, now: int, *, pending_until: int | None = None) -> None:
     """Сгруппировать правки уже отправленной сводки в одном ближайшем обновлении."""
+    if event["attempts"]:
+        # У старой записи без номера попытка относится к редакции до изменения.
+        event.setdefault("attempt_revision", event["revision"])
     event["revision"] += 1
     if event["message"] is not None:
         due = min(max(pending_until or now, now + COALESCE), event["until"])

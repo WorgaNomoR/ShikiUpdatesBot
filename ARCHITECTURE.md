@@ -735,8 +735,11 @@ acknowledges against the restore generation and target lease after it. Later rea
 comments coalesce into edits. Only the owner can open the private paginated view. Removing
 the final response updates a known summary to empty. If Telegram confirms the summary is
 missing, clear its address and schedule a replacement for any remaining responses.
-RetryAfter delays the consumer. A lost initial send response can cause a repeat before
-a summary address is confirmed.
+RetryAfter delays the consumer. The attempt records the revision it tried to deliver.
+After the final retry fails, a newer revision renews the budget when the stored backoff
+ends. An older state without an attempt revision binds its current budget to the revision
+before the next change. A lost initial send response can cause a repeat before a summary
+address is confirmed.
 
 The optional v1 JSON member admits new content up to 3 MiB and reserves progress within a 4 MiB cap. Read and
 restore validate the same profile/owner-bound format. Both backup modes filter expired

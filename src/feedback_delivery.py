@@ -168,17 +168,21 @@ async def deliver_summary(bot, *, now: int | None = None, cleanup: bool = False)
             default=None,
         )
         has_ready = any(row["ready"] <= now < row["until"] for row in event["responses"].values())
-        if (event["message"] is None and not has_ready) or event["attempts"] >= MAX_ATTEMPTS:
+        version = event["revision"]
+        exhausted = event["attempts"] >= MAX_ATTEMPTS
+        if (event["message"] is None and not has_ready) or (
+            exhausted and event.get("attempt_revision", version) == version
+        ):
             event.update(due=future, attempts=0)
             save_feedback_state(state)
             return 1
 
-        version = event["revision"]
         target = event["message"]
         prior_uncertainty = event["uncertain"]
-        attempt = event["attempts"] + 1
+        attempt = 1 if exhausted else event["attempts"] + 1
         event.update(
             attempts=attempt,
+            attempt_revision=version,
             uncertain=target is None,
             due=min(now + BACKOFF[min(attempt, len(BACKOFF)) - 1], event["until"]),
         )
@@ -217,7 +221,10 @@ async def deliver_summary(bot, *, now: int | None = None, cleanup: bool = False)
             return 1
         state = load_feedback_state()
         event = state["events"].get(key)
-        if event is None or event["message"] != target or event["attempts"] != attempt:
+        if (
+            event is None or event["message"] != target
+            or event["attempts"] != attempt or event.get("attempt_revision") != version
+        ):
             return 1
 
         event["uncertain"] = target is None and (prior_uncertainty or result.uncertain)
