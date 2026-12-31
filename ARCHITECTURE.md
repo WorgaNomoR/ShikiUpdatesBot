@@ -724,9 +724,13 @@ older outbox can replay work whose later delivery evidence was outside that snap
 Only bot-authored private controls and input from a matching live subscription are accepted.
 Explicit set and remove actions make retries of the same button idempotent. One durable
 invitation per subscriber accepts an ordinary private message of up to 1,000 characters.
-Its independent input deadline keeps later unrelated text outside the flow. A fresh invitation
-supersedes earlier input; stored invitations from versions without an input deadline can be
-reopened. Comment pages pack at most three complete HTML rows by visible UTF-16 length,
+Per-message keyboard edits serialize and read the current selection before sending.
+The explicit comment click records the Telegram update ID and input deadline before sending
+the invitation. Concurrent text waits for the send to settle and must follow the click and
+any confirmed prompt ID. An uncertain send preserves that bounded authorization. A confirmed
+rejection closes it. A newer invitation supersedes earlier input, and cancellation binds to
+the request or to the message ID for older prompts. Stored invitations from versions without
+an input deadline can be reopened. Comment pages pack at most three complete HTML rows by visible UTF-16 length,
 including the profile links, copyable IDs, quoted comment text, title and pagination.
 
 A reaction starts a silent wait of up to 60 seconds. Opening the reply prompt before that deadline
@@ -752,7 +756,9 @@ Both backup modes filter expired feedback and warn the owner if an unreadable or
 file is omitted. Restore validates the same profile/owner-bound format, filters expired rows under
 the state transaction, and releases archived comment prompts for delivery. Accepted text and absolute
 expiry remain intact. Missing or invalid archived feedback preserves local feedback, and an invalid
-member is reported as skipped. Already delivered archives are snapshots.
+member is reported as skipped. If the local feedback file cannot be snapshotted for rollback,
+restore skips its replacement and publishes the remaining candidate. Already delivered archives
+are snapshots.
 Feedback maintenance and delivery run independently of Shikimori polling.
 
 Evidence: [state and archive tests](tests/test_feedback_state.py), [summary delivery tests](tests/test_feedback_delivery.py),

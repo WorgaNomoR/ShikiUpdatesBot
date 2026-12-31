@@ -213,10 +213,12 @@ def feedback_enabled() -> bool:
     return _feedback_snapshot()["enabled"]
 
 
-def feedback_accepts_text(user_id: int, now: int) -> bool:
+def feedback_accepts_text(user_id: int, now: int, update_id: int, message_id: int) -> bool:
     """Проверить ожидание текста по неизменяемому снимку."""
     state = _feedback_snapshot()
-    return state["enabled"] and feedback_state.active_input(state, str(user_id), now) is not None
+    cid = str(user_id)
+    key = feedback_state.active_input(state, cid, now) if state["enabled"] else None
+    return key is not None and feedback_state.input_matches(state["events"][key]["responses"][cid], update_id, message_id)
 
 
 def feedback_event_expiry(key: str) -> int:

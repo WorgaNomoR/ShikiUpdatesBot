@@ -7,6 +7,7 @@ import re
 import time
 from functools import wraps
 from html import escape
+from weakref import WeakValueDictionary
 
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import (
@@ -14,6 +15,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    Update,
 )
 
 import feedback_state as feedback
@@ -47,9 +49,11 @@ _DISABLED = "Владелец выключил приём откликов."
 _UNAVAILABLE = "Этот отклик недоступен."
 _EXPIRED = "Срок для отклика истёк."
 _PAGE_SIZE = 3
-_opening_prompts: set[str] = set()
+_opening_prompts: dict[str, asyncio.Event] = {}
+_reaction_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 _VIEW = re.compile(r"[0-9a-f]{32}:[0-9]{1,6}")
 _REACTION = re.compile(r"[rx][012]")
+_CANCEL = re.compile(r"([0-9a-f]{32}):([0-9]{1,16})")
 
 
 def _personal(message, user_id: int, bot_id: int) -> bool:
@@ -83,7 +87,7 @@ def _membership(user_id: int) -> str | None:
 
 
 @_safe_feedback
-async def feedback_callback(callback: CallbackQuery) -> None:
+async def feedback_callback(callback: CallbackQuery, event_update: Update) -> None:
     """Применить явную установку/снятие, чтобы повтор одного запроса был безопасен."""
     actor = callback.from_user
     message = callback.message
@@ -93,6 +97,10 @@ async def feedback_callback(callback: CallbackQuery) -> None:
     action, _, token = (callback.data or "").removeprefix(CALLBACK_PREFIX).partition(":")
     if action == "v":
         await _show_comments(callback, token)
+        return
+    cancellation = _CANCEL.fullmatch(token) if action == "k" else None
+    if cancellation:
+        await _cancel_registered_prompt(callback, cancellation[1], int(cancellation[2]))
         return
     if action not in {"c", "k"} and not _REACTION.fullmatch(action):
         await callback.answer(_UNAVAILABLE, show_alert=True)
@@ -126,7 +134,7 @@ async def feedback_callback(callback: CallbackQuery) -> None:
             else:
                 available = action not in {"c", "k"} or own_response
             if available and action == "k":
-                available = current["prompt"] == message.message_id
+                available = current.get("input_update") is None and current["prompt"] == message.message_id
                 if available:
                     feedback.release_input(event, current, now)
                     save_feedback_state(state)
@@ -140,11 +148,9 @@ async def feedback_callback(callback: CallbackQuery) -> None:
                     if selected == index:
                         discarded_prompt = current["prompt"]
                         del event["responses"][cid]
-                        selected = None
                         feedback.mark_changed(event, now)
                         save_feedback_state(state)
                 elif current is None or selected != index or current["membership"] != membership:
-                    selected = index
                     if current is None or current["membership"] != membership:
                         current = {
                             "emoji": index,
@@ -168,20 +174,64 @@ async def feedback_callback(callback: CallbackQuery) -> None:
     await callback.answer()
     if action == "c":
         if cid not in _opening_prompts:
-            _opening_prompts.add(cid)
+            settled = asyncio.Event()
+            _opening_prompts[cid] = settled
             try:
-                await _open_prompt(message, key, cid, token, snapshot, generation)
+                discarded = await _open_prompt(message, key, cid, event_update.update_id, snapshot, generation)
             finally:
-                _opening_prompts.remove(cid)
+                del _opening_prompts[cid]
+                settled.set()
+            for prompt_id in discarded:
+                await _remove_prompt(callback.bot, actor.id, prompt_id)
     elif action == "k":
         await _remove_prompt(callback.bot, actor.id, message.message_id)
     else:
         if discarded_prompt is not None:
             await _remove_prompt(callback.bot, actor.id, discarded_prompt)
+        await _refresh_reaction_keyboard(message, key, cid, token, membership)
+
+
+async def _refresh_reaction_keyboard(message: Message, key: str, cid: str, token: str, membership: str) -> None:
+    """По очереди отрисовать актуальную реакцию одного сообщения."""
+    lock = _reaction_locks.setdefault((message.chat.id, message.message_id), asyncio.Lock())
+    async with lock:
+        async with restorable_state_transaction():
+            state = load_feedback_state()
+            event = state["events"].get(key)
+            if not event or not state["enabled"] or _membership(int(cid)) != membership:
+                return
+            row = event["responses"].get(cid)
+            selected = (
+                row["emoji"] if row and row["membership"] == membership and row["until"] > int(time.time()) else None
+            )
         try:
             await message.edit_reply_markup(reply_markup=reaction_keyboard(token, selected))
         except TelegramAPIError:
             pass
+
+
+async def _cancel_registered_prompt(callback: CallbackQuery, key: str, input_update: int) -> None:
+    """Отменить именно тот ввод, которому принадлежит приглашение."""
+    message = callback.message
+    user_id = callback.from_user.id
+    async with restorable_state_transaction():
+        state = load_feedback_state()
+        event = state["events"].get(key)
+        row = event["responses"].get(str(user_id)) if event else None
+        available = (
+            row is not None and row.get("input_update") == input_update
+            and row["membership"] == _membership(user_id)
+            and row["until"] > int(time.time())
+            and row["prompt"] in {None, message.message_id}
+        )
+        if available:
+            feedback.release_input(event, row, int(time.time()))
+            save_feedback_state(state)
+    if not available:
+        await callback.answer(_UNAVAILABLE, show_alert=True)
+        return
+    await callback.answer()
+    await _remove_prompt(callback.bot, user_id, message.message_id)
 
 
 async def _remove_prompt(bot, user_id: int, prompt_id: int) -> None:
@@ -196,11 +246,11 @@ async def _remove_prompt(bot, user_id: int, prompt_id: int) -> None:
 
 
 async def _open_prompt(
-    message: Message, key: str, cid: str, token: str, snapshot: dict, generation: int,
-) -> None:
-    """Открыть ограниченный по времени ввод сообщения для одного отклика."""
+    message: Message, key: str, cid: str, input_update: int, snapshot: dict, generation: int,
+) -> set[int]:
+    """Записать явное разрешение на ввод до отправки приглашения."""
     user_id = int(cid)
-    previous_ready = None
+    discarded: set[int] = set()
     async with restorable_state_transaction():
         now = int(time.time())
         state = load_feedback_state()
@@ -214,61 +264,69 @@ async def _open_prompt(
             or restorable_restore_generation() != generation
             or _membership(user_id) != current["membership"]
         ):
-            return
+            return discarded
         input_until = min(now + feedback.COMMENT_WAIT, current["until"] - feedback.DELIVERY_RESERVE)
+        if current["prompt"] is not None:
+            discarded.add(current["prompt"])
+        previous_key = feedback.active_input(state, cid, now)
+        if previous_key is not None:
+            previous = state["events"][previous_key]
+            previous_row = previous["responses"][cid]
+            if previous_row.get("input_update", 0) >= input_update:
+                return set()
+            replaced = feedback.release_input(previous, previous_row, now)
+            if replaced is not None:
+                discarded.add(replaced)
+        previous_ready = current["ready"]
         if now < current["ready"] < input_until and current["text"] is None:
-            previous_ready = current["ready"]
             current["ready"] = input_until
             feedback.mark_changed(event, now)
-            save_feedback_state(state)
+        current.update(prompt=None, input_until=input_until, input_update=input_update)
+        save_feedback_state(state)
 
+    prompt_id = None
     try:
         prompt = await asyncio.wait_for(
             message.answer(
                 _PROMPT,
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="❌ Отмена", callback_data=f"{CALLBACK_PREFIX}k:{token}"),
+                    InlineKeyboardButton(text="❌ Отмена", callback_data=f"{CALLBACK_PREFIX}k:{key}:{input_update}"),
                 ]]),
             ),
             timeout=10,
         )
+        prompt_id = prompt.message_id
+        discarded.add(prompt_id)
     except (TimeoutError, TelegramAPIError) as error:
-        if previous_ready is None or classify_send_error(error) is not SendOutcome.CONFIRMED_REJECTION:
-            return
-        prompt = None
+        if classify_send_error(error) not in {SendOutcome.CONFIRMED_REJECTION, SendOutcome.NOT_DISPATCHED}:
+            return discarded
 
-    discarded = prompt.message_id if prompt is not None else None
     async with restorable_state_transaction():
         now = int(time.time())
         if restorable_restore_generation() == generation:
             state = load_feedback_state()
             event = state["events"].get(key)
             row = event["responses"].get(cid) if event else None
-            # Смена эмодзи сохраняет тот же отклик и его окно комментария.
-            if row is not None and row == {**current, "emoji": row["emoji"]}:
-                if prompt is None:
-                    row["ready"] = previous_ready
-                    feedback.mark_changed(event, now, pending_until=previous_ready)
-                    save_feedback_state(state)
-                elif state["enabled"] and now < input_until and _membership(user_id) == row["membership"]:
-                    previous_key = feedback.active_input(state, cid, now)
-                    discarded = row["prompt"]
-                    if previous_key is not None:
-                        previous = state["events"][previous_key]
-                        discarded = feedback.release_input(previous, previous["responses"][cid], now)
-                    row.update(prompt=prompt.message_id, input_until=input_until)
-                    save_feedback_state(state)
-    if discarded is not None:
-        await _remove_prompt(message.bot, user_id, discarded)
+            if row is not None and row.get("input_update") == input_update:
+                if prompt_id is not None and state["enabled"] and now < input_until and _membership(user_id) == row["membership"]:
+                    row["prompt"] = prompt_id
+                    discarded.remove(prompt_id)
+                else:
+                    feedback.release_input(event, row, now, previous_ready=previous_ready)
+                save_feedback_state(state)
+    return discarded
 
 
-async def pending_feedback_text(message: Message) -> bool:
+async def pending_feedback_text(message: Message, event_update: Update) -> bool:
     """Пропустить обычный текст только в рамках открытого ввода."""
     actor = message.from_user
     if actor is None or actor.id == OWNER_ID or message.chat.id != actor.id:
         return False
+    opening = _opening_prompts.get(str(actor.id))
+    if opening is not None:
+        await opening.wait()
     try:
-        return feedback_accepts_text(actor.id, int(time.time()))
+        return feedback_accepts_text(actor.id, int(time.time()), event_update.update_id, message.message_id)
     except feedback.FeedbackStateError:
         return False
 
@@ -294,12 +352,13 @@ async def cancel_feedback_input(message: Message) -> bool:
             save_feedback_state(state)
     except feedback.FeedbackStateError:
         return False
-    await _remove_prompt(message.bot, actor.id, prompt)
+    if prompt is not None:
+        await _remove_prompt(message.bot, actor.id, prompt)
     return True
 
 
 @_safe_feedback
-async def feedback_comment(message: Message) -> None:
+async def feedback_comment(message: Message, event_update: Update) -> None:
     """Сохранить следующее личное текстовое сообщение в открытый отклик."""
     actor = message.from_user
     if actor is None or message.chat.type != "private" or message.chat.id != actor.id:
@@ -319,7 +378,9 @@ async def feedback_comment(message: Message) -> None:
             elif key is not None:
                 event = state["events"][key]
                 row = event["responses"][cid]
-                if row["membership"] == membership and row["prompt"] < message.message_id:
+                if row["membership"] == membership and feedback.input_matches(
+                    row, event_update.update_id, message.message_id,
+                ):
                     if not 0 < len(text) <= feedback.COMMENT_LIMIT:
                         notice = f"Напиши от 1 до {feedback.COMMENT_LIMIT} символов."
                     else:

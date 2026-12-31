@@ -2,8 +2,11 @@
 # Copyright (C) 2026  WorgaNomoR
 """Отклик и ответ в личке через настоящие границы хранения."""
 
+import asyncio
 import re
+from functools import partial
 from html import unescape
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import (
     AsyncMock,
@@ -13,7 +16,10 @@ from unittest.mock import (
 import pytest
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import SendMessage
-from aiogram.types import Message
+from aiogram.types import (
+    Message,
+    Update,
+)
 
 import feedback_delivery as delivery
 import feedback_state as feedback
@@ -56,12 +62,16 @@ def feedback_flow(backup_env, monkeypatch):
     token = keypad.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
     actor = SimpleNamespace(id=USER, full_name="Лена")
     message = _message()
+    update_ids = count(1)
 
-    def callback(action, *, source=message, user=actor, claim=token):
+    def callback(action, *, source=message, user=actor, claim=token, data=None):
         return SimpleNamespace(
             message=source, bot=message.bot, from_user=user,
-            data=f"feedback:{action}:{claim}", answer=AsyncMock(),
+            data=data or f"feedback:{action}:{claim}", answer=AsyncMock(),
         )
+
+    async def dispatch(handler, payload, *, update_id=None):
+        return await handler(payload, Update(update_id=next(update_ids) if update_id is None else update_id))
 
     def row():
         return storage.load_feedback_state()["events"][key]["responses"].get(str(USER))
@@ -69,14 +79,17 @@ def feedback_flow(backup_env, monkeypatch):
     return SimpleNamespace(
         clock=clock, key=key, membership=membership, token=token,
         callback=callback, row=row, message=message, actor=actor,
+        click=partial(dispatch, handlers.feedback_callback),
+        pending=partial(dispatch, handlers.pending_feedback_text),
+        comment=partial(dispatch, handlers.feedback_comment),
     )
 
 
 @pytest.mark.asyncio
 async def test_prompt_extends_silent_wait_and_accepts_plain_text(feedback_flow):
     flow = feedback_flow
-    await handlers.feedback_callback(flow.callback("r1"))
-    await handlers.feedback_callback(flow.callback("r1"))
+    await flow.click(flow.callback("r1"))
+    await flow.click(flow.callback("r1"))
     assert flow.row()["ready"] == NOW + 60
     assert flow.row()["emoji"] == 1
     keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
@@ -85,41 +98,138 @@ async def test_prompt_extends_silent_wait_and_accepts_plain_text(feedback_flow):
     assert "Добавить комментарий" in keyboard[1][0].text
 
     flow.clock[0] += 45
-    await handlers.feedback_callback(flow.callback("c"))
+    await flow.click(flow.callback("c"))
     assert flow.row()["ready"] == NOW + 45 + 900
     assert flow.row()["prompt"] == 42
     reply = _message(43)
     reply.from_user = flow.actor
     reply.text = "Почему девять?"
-    assert await handlers.pending_feedback_text(reply)
+    assert await flow.pending(reply)
     assert flow.message.answer.await_args.args[0] == "Напиши комментарий одним сообщением."
 
     flow.clock[0] += 200
-    await handlers.feedback_comment(reply)
+    await flow.comment(reply)
     reply.bot.delete_message.assert_awaited_once_with(USER, 42)
-    assert not await handlers.pending_feedback_text(reply)
+    assert not await flow.pending(reply)
     assert flow.row()["text"] == "Почему девять?"
     assert flow.row()["ready"] == flow.clock[0]
     assert flow.row()["prompt"] is None
 
-    await handlers.feedback_callback(flow.callback("r2"))
+    await flow.click(flow.callback("r2"))
     assert flow.row()["emoji"] == 2 and flow.row()["text"] == "Почему девять?"
     keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
     assert [button.style for button in keyboard[0]] == [None, None, "primary"]
-    await handlers.feedback_callback(flow.callback("x2"))
+    await flow.click(flow.callback("x2"))
     assert flow.row() is None
     keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
     assert [button.style for button in keyboard[0]] == [None, None, None]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delay", ["answer", "edit"])
+async def test_concurrent_reactions_leave_the_latest_keyboard(feedback_flow, delay):
+    flow = feedback_flow
+    blocked = asyncio.Event()
+    resume = asyncio.Event()
+    displayed = None
+
+    async def pause():
+        blocked.set()
+        await resume.wait()
+
+    first = flow.callback("r1")
+    if delay == "answer":
+        first.answer.side_effect = pause
+
+    async def edit(*, reply_markup):
+        nonlocal displayed
+        buttons = reply_markup.inline_keyboard[0]
+        if delay == "edit" and buttons[1].style == "primary":
+            await pause()
+        displayed = buttons
+
+    flow.message.edit_reply_markup.side_effect = edit
+    first_click = asyncio.create_task(flow.click(first))
+    await blocked.wait()
+    second_answered = asyncio.Event()
+    second = flow.callback("r2")
+    second.answer.side_effect = second_answered.set
+    second_click = asyncio.create_task(flow.click(second))
+    await second_answered.wait()
+    resume.set()
+    await asyncio.gather(first_click, second_click)
+    assert flow.row()["emoji"] == 2
+    assert [button.style for button in displayed] == [None, None, "primary"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["sent", "timeout", "rejected"])
+async def test_text_during_prompt_send_waits_for_the_outcome(feedback_flow, outcome):
+    flow = feedback_flow
+    sent = asyncio.Event()
+    respond = asyncio.Event()
+
+    async def send_prompt(*args, **kwargs):
+        sent.set()
+        await respond.wait()
+        if outcome == "rejected":
+            raise TelegramForbiddenError(
+                method=SendMessage(chat_id=USER, text="x"), message="Forbidden",
+            )
+        if outcome == "timeout":
+            raise TimeoutError
+        return SimpleNamespace(message_id=42)
+
+    await flow.click(flow.callback("r1"))
+    flow.message.answer.side_effect = send_prompt
+    opening = asyncio.create_task(flow.click(flow.callback("c"), update_id=30))
+    await sent.wait()
+    reply = _message(43)
+    reply.from_user = flow.actor
+    reply.text = "Ранний комментарий"
+    pending = asyncio.create_task(flow.pending(reply, update_id=31))
+    await asyncio.sleep(0)
+    was_waiting = not pending.done()
+    respond.set()
+    await opening
+
+    assert was_waiting
+    assert await pending is (outcome != "rejected")
+    assert not await flow.pending(reply, update_id=29)
+    if outcome != "rejected":
+        await flow.comment(reply, update_id=31)
+        assert flow.row()["text"] == reply.text
+        assert flow.row().get("input_until") is None
+    else:
+        assert flow.row()["text"] is None
+        assert flow.row()["ready"] == NOW + 60
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_uncertain_prompt_send_closes_only_its_window(feedback_flow):
+    flow = feedback_flow
+    await flow.click(flow.callback("r1"))
+    flow.message.answer.side_effect = TimeoutError
+    await flow.click(flow.callback("c"))
+    cancel = flow.message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    reply = _message(43)
+    reply.from_user = flow.actor
+    assert await flow.pending(reply)
+
+    await flow.click(flow.callback("k", source=_message(42), data=cancel.callback_data))
+    assert not await flow.pending(reply)
+    flow.message.bot.delete_message.assert_awaited_once_with(USER, 42)
+
+
+@pytest.mark.asyncio
 async def test_restoring_feedback_does_not_reopen_a_cancelled_prompt(feedback_flow):
     flow = feedback_flow
-    await handlers.feedback_callback(flow.callback("r1"))
-    await handlers.feedback_callback(flow.callback("c"))
+    await flow.click(flow.callback("r1"))
+    await flow.click(flow.callback("c"))
     archive, _ = await _build_backup_zip()
     flow.clock[0] += 5
-    await handlers.feedback_callback(flow.callback("k", source=_message(42)))
+    cancel = flow.message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    await flow.click(flow.callback("k", source=_message(42), data=cancel.callback_data))
 
     await restore_backup_zip(archive)
 
@@ -129,7 +239,7 @@ async def test_restoring_feedback_does_not_reopen_a_cancelled_prompt(feedback_fl
     assert row["prompt"] is None and row.get("input_until") is None
     message = _message(43)
     message.from_user = flow.actor
-    assert not await handlers.pending_feedback_text(message)
+    assert not await flow.pending(message)
     bot = AsyncMock()
     bot.send_message.return_value = SimpleNamespace(message_id=185)
     await delivery.deliver_summary(bot, now=flow.clock[0])
@@ -141,8 +251,8 @@ async def test_final_minute_shortens_wait_and_leaves_time_for_delivery(feedback_
     flow = feedback_flow
     until = NOW + feedback.WINDOW
     flow.clock[0] = until - 30
-    await handlers.feedback_callback(flow.callback("r1"))
-    await handlers.feedback_callback(flow.callback("c"))
+    await flow.click(flow.callback("r1"))
+    await flow.click(flow.callback("c"))
     assert flow.row()["ready"] == until - 25
     assert flow.row()["input_until"] == until - 25
     bot = AsyncMock()
@@ -156,7 +266,7 @@ async def test_reaction_too_close_to_expiry_is_not_confirmed(feedback_flow):
     flow = feedback_flow
     flow.clock[0] = NOW + feedback.WINDOW - 5
     reaction = flow.callback("r1")
-    await handlers.feedback_callback(reaction)
+    await flow.click(reaction)
 
     reaction.answer.assert_awaited_once_with("Срок для отклика истёк.", show_alert=True)
     assert flow.row() is None
@@ -167,18 +277,18 @@ async def test_reaction_too_close_to_expiry_is_not_confirmed(feedback_flow):
 @pytest.mark.parametrize("replace_reaction", [True, False])
 async def test_rejected_prompt_restores_reaction_deadline(feedback_flow, replace_reaction):
     flow = feedback_flow
-    await handlers.feedback_callback(flow.callback("r1"))
+    await flow.click(flow.callback("r1"))
     flow.clock[0] += 45
 
     async def reject_prompt(*args, **kwargs):
         if replace_reaction:
-            await handlers.feedback_callback(flow.callback("r2"))
+            await flow.click(flow.callback("r2"))
         raise TelegramForbiddenError(
             method=SendMessage(chat_id=USER, text="x"), message="Forbidden: bot was blocked by the user",
         )
 
     flow.message.answer.side_effect = reject_prompt
-    await handlers.feedback_callback(flow.callback("c"))
+    await flow.click(flow.callback("c"))
 
     row = flow.row()
     assert row["ready"] == NOW + 60
@@ -191,37 +301,37 @@ async def test_rejected_prompt_restores_reaction_deadline(feedback_flow, replace
 @pytest.mark.asyncio
 async def test_group_foreign_token_unsubscribe_and_expiry_do_not_mutate(feedback_flow):
     flow = feedback_flow
-    await handlers.feedback_callback(flow.callback("r0", source=_message(chat_type="group")))
+    await flow.click(flow.callback("r0", source=_message(chat_type="group")))
     assert flow.row() is None
     foreign = feedback.make_token(flow.key, NOW + feedback.WINDOW, flow.membership, USER + 1)
-    await handlers.feedback_callback(flow.callback("r0", claim=foreign))
+    await flow.click(flow.callback("r0", claim=foreign))
     assert flow.row() is None
     storage.save_subscribers({})
-    await handlers.feedback_callback(flow.callback("r0"))
+    await flow.click(flow.callback("r0"))
     assert flow.row() is None
     storage.save_subscribers({USER: "Лена"})
     token = feedback.make_token(
         flow.key, NOW + feedback.WINDOW, storage.notification_memberships()[USER], USER,
     )
     flow.clock[0] += feedback.WINDOW
-    await handlers.feedback_callback(flow.callback("r0", claim=token))
+    await flow.click(flow.callback("r0", claim=token))
     assert flow.row() is None
 
 
 @pytest.mark.asyncio
 async def test_cancel_comment_releases_wait_and_invalidates_only_that_prompt(feedback_flow):
     flow = feedback_flow
-    await handlers.feedback_callback(flow.callback("r1"))
-    await handlers.feedback_callback(flow.callback("c"))
+    await flow.click(flow.callback("r1"))
+    await flow.click(flow.callback("c"))
     button = flow.message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
     assert button.text == "❌ Отмена"
-    assert button.callback_data == f"feedback:k:{flow.token}"
+    assert button.callback_data == f"feedback:k:{flow.key}:{flow.row()['input_update']}"
 
     flow.clock[0] += 20
-    await handlers.feedback_callback(flow.callback("k", source=_message(41)))
+    await flow.click(flow.callback("k", source=_message(41), data=button.callback_data))
     assert flow.row()["ready"] == NOW + 900
     prompt = _message(42)
-    await handlers.feedback_callback(flow.callback("k", source=prompt))
+    await flow.click(flow.callback("k", source=prompt, data=button.callback_data))
     assert flow.row()["prompt"] is None
     assert flow.row()["emoji"] == 1
     assert flow.row()["ready"] == NOW + 20
@@ -230,8 +340,8 @@ async def test_cancel_comment_releases_wait_and_invalidates_only_that_prompt(fee
     prompt.answer.assert_not_awaited()
 
     flow.message.answer.return_value = SimpleNamespace(message_id=43)
-    await handlers.feedback_callback(flow.callback("c"))
-    await handlers.feedback_callback(flow.callback("k", source=prompt))
+    await flow.click(flow.callback("c"))
+    await flow.click(flow.callback("k", source=prompt, data=button.callback_data))
     assert flow.row()["prompt"] == 43
     assert flow.row()["ready"] == NOW + 20
 
@@ -239,8 +349,8 @@ async def test_cancel_comment_releases_wait_and_invalidates_only_that_prompt(fee
 @pytest.mark.asyncio
 async def test_disabled_feedback_refuses_old_controls_and_keeps_accepted_reaction(feedback_flow):
     flow = feedback_flow
-    await handlers.feedback_callback(flow.callback("r1"))
-    await handlers.feedback_callback(flow.callback("c"))
+    await flow.click(flow.callback("r1"))
+    await flow.click(flow.callback("c"))
     state = storage.load_feedback_state()
     state["enabled"] = False
     storage.save_feedback_state(state)
@@ -257,12 +367,12 @@ async def test_disabled_feedback_refuses_old_controls_and_keeps_accepted_reactio
 
     flow.clock[0] += 600
     attempt = flow.callback("r2")
-    await handlers.feedback_callback(attempt)
+    await flow.click(attempt)
     attempt.answer.assert_awaited_once_with("Владелец выключил приём откликов.", show_alert=True)
     reply = _message(43)
     reply.from_user = flow.actor
     reply.text = "Отклик"
-    await handlers.feedback_comment(reply)
+    await flow.comment(reply)
     assert flow.row()["text"] is None and flow.row()["emoji"] == 1
 
     bot = AsyncMock()
@@ -272,22 +382,22 @@ async def test_disabled_feedback_refuses_old_controls_and_keeps_accepted_reactio
     state = storage.load_feedback_state()
     state["enabled"] = True
     storage.save_feedback_state(state)
-    await handlers.feedback_callback(flow.callback("r2"))
+    await flow.click(flow.callback("r2"))
     assert flow.row()["emoji"] == 2
 
 
 @pytest.mark.asyncio
 async def test_thousand_characters_fit_and_over_limit_keeps_prompt(feedback_flow):
     flow = feedback_flow
-    await handlers.feedback_callback(flow.callback("r1"))
-    await handlers.feedback_callback(flow.callback("c"))
+    await flow.click(flow.callback("r1"))
+    await flow.click(flow.callback("c"))
     reply = _message(43)
     reply.from_user = flow.actor
     reply.text = "🎬" * 1001
-    await handlers.feedback_comment(reply)
+    await flow.comment(reply)
     assert flow.row()["text"] is None and flow.row()["prompt"] == 42
     reply.text = "🎬" * 1000
-    await handlers.feedback_comment(reply)
+    await flow.comment(reply)
     assert flow.row()["text"] == reply.text
 
 
@@ -313,16 +423,16 @@ async def test_plain_input_expires_and_can_be_reopened_within_feedback_window(fe
     flow = feedback_flow
     message = _message(50)
     message.from_user = flow.actor
-    await handlers.feedback_callback(flow.callback("r1"))
-    await handlers.feedback_callback(flow.callback("c"))
-    assert await handlers.pending_feedback_text(message)
+    await flow.click(flow.callback("r1"))
+    await flow.click(flow.callback("c"))
+    assert await flow.pending(message)
 
     flow.clock[0] += 901
-    assert not await handlers.pending_feedback_text(message)
+    assert not await flow.pending(message)
     flow.message.answer.return_value = SimpleNamespace(message_id=48)
-    await handlers.feedback_callback(flow.callback("c"))
-    assert await handlers.pending_feedback_text(message)
+    await flow.click(flow.callback("c"))
+    assert await flow.pending(message)
     assert flow.row()["ready"] == NOW + 900
     assert await handlers.cancel_feedback_input(message)
-    assert not await handlers.pending_feedback_text(message)
+    assert not await flow.pending(message)
     assert flow.row()["emoji"] == 1

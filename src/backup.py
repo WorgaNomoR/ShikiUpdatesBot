@@ -897,16 +897,29 @@ def _publish_restore_files(pending: dict[str, str], *, remove: tuple[str, ...] =
             existed: dict[str, bool] = {}
 
             changes = {**pending, **{name: None for name in remove}}
-            for name, payload in changes.items():
+            for name, payload in tuple(changes.items()):
                 target = DATA_DIR / name
+                try:
+                    is_file = target.is_file()
+                    if name == feedback.FILE_NAME and not is_file and target.exists():
+                        raise OSError("feedback_target_not_regular")
+                    old_data = target.read_bytes() if is_file else None
+                except OSError as exc:
+                    if name != feedback.FILE_NAME:
+                        raise
+                    log.warning("Восстановление: недоступен локальный файл откликов (%s).", type(exc).__name__)
+                    del changes[name]
+                    continue
                 if payload is not None:
                     _atomic_write(new_root / name, payload)
-                existed[name] = target.is_file()
+                existed[name] = old_data is not None
                 if existed[name]:
                     original = old_root / name
                     original.parent.mkdir(parents=True, exist_ok=True)
-                    original.write_bytes(target.read_bytes())
+                    original.write_bytes(old_data)
 
+            if not changes:
+                raise ValueError("нет файлов, которые можно безопасно восстановить")
             published: list[str] = []
             try:
                 for name, payload in changes.items():
@@ -939,7 +952,7 @@ def _publish_restore_files(pending: dict[str, str], *, remove: tuple[str, ...] =
                 raise ValueError(
                     "не удалось применить архив; исходное состояние восстановлено"
                 ) from publish_error
-            return list(pending)
+            return [name for name, payload in changes.items() if payload is not None]
     except ValueError:
         raise
     except Exception as e:
@@ -1141,6 +1154,8 @@ async def restore_backup_zip(raw: bytes) -> dict:
             else ()
         )
         restored = _publish_restore_files(pending, remove=remove)
+        if feedback.FILE_NAME in pending and feedback.FILE_NAME not in restored:
+            skipped.append(feedback.FILE_NAME)
         mark_restorable_state_restored()
         if restored_fact_document is not None:
             activate_restored_fact_bank(restored_fact_document)

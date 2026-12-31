@@ -97,7 +97,7 @@ def _check_response(cid: str, row: object, until: int) -> bool:
         and len(cid) <= 16
         and _number(int(cid), 1)
         and isinstance(row, dict)
-        and set(row) - {"input_until"} == {"emoji", "name", "text", "until", "ready", "prompt", "membership"}
+        and set(row) - {"input_until", "input_update"} == {"emoji", "name", "text", "until", "ready", "prompt", "membership"}
         and _number(row["emoji"], 0, len(REACTIONS) - 1)
         and _text(row["name"], NAME_LIMIT)
         and (row["text"] is None or _text(row["text"], COMMENT_LIMIT))
@@ -106,7 +106,14 @@ def _check_response(cid: str, row: object, until: int) -> bool:
         and (row["prompt"] is None or _number(row["prompt"], 1))
         and (
             row.get("input_until") is None
-            or (row["prompt"] is not None and _number(row["input_until"], 1, row["until"]))
+            or (
+                _number(row["input_until"], 1, row["until"])
+                and (row["prompt"] is not None or "input_update" in row)
+            )
+        )
+        and (
+            "input_update" not in row
+            or (row.get("input_until") is not None and _number(row["input_update"], 1))
         )
         and _hex(row["membership"])
     )
@@ -121,9 +128,15 @@ def active_input(state: dict, cid: str, now: int) -> str | None:
     return None
 
 
+def input_matches(row: dict, update_id: int, message_id: int) -> bool:
+    """Принять только новое сообщение после нажатия кнопки и известного приглашения."""
+    return update_id > row.get("input_update", 0) and message_id > (row["prompt"] or 0)
+
+
 def _clear_input(row: dict, now: int) -> bool:
     """Закрыть приглашение и вернуть признак готовой к отправке реакции."""
     row.pop("input_until", None)
+    row.pop("input_update", None)
     row["prompt"] = None
     if row["ready"] > now:
         row["ready"] = now
@@ -131,11 +144,11 @@ def _clear_input(row: dict, now: int) -> bool:
     return False
 
 
-def release_input(event: dict, row: dict, now: int) -> int:
+def release_input(event: dict, row: dict, now: int, *, previous_ready: int | None = None) -> int | None:
     """Закрыть приглашение и снять ожидание с уже принятой реакции."""
     prompt = row["prompt"]
-    if _clear_input(row, now):
-        mark_changed(event, now)
+    if _clear_input(row, now if previous_ready is None else previous_ready):
+        mark_changed(event, now, pending_until=previous_ready)
     return prompt
 
 
@@ -144,7 +157,7 @@ def close_restored_inputs(state: dict, now: int) -> None:
     for event in state["events"].values():
         reschedule = False
         for row in event["responses"].values():
-            if row["prompt"] is not None and _clear_input(row, now):
+            if (row["prompt"] is not None or row.get("input_until") is not None) and _clear_input(row, now):
                 reschedule = True
         if reschedule:
             mark_changed(event, now)

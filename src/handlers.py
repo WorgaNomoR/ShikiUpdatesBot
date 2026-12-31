@@ -3444,7 +3444,7 @@ async def backup_receive(message: Message, state: FSMContext) -> None:
     if "facts.json" in restored:
         lines.append("\n💡 Дополнительный банк фактов восстановлен и активирован.")
     if FEEDBACK_FILE_NAME in skipped:
-        lines.append("\n⚠️ Отклики подписчиков не восстановлены: файл в архиве повреждён или недоступен.")
+        lines.append("\n⚠️ Отклики подписчиков пропущены. Не удалось прочитать их файл.")
     if skipped:
         lines.append(f"\n⏭️ Пропущено (вне белого списка/битые): {len(skipped)}")
     await _safe_delete(message.bot, message.chat.id, message.message_id)

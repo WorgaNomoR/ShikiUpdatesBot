@@ -115,3 +115,29 @@ async def test_damaged_feedback_archive_preserves_local_feedback_and_restores_he
     result = await backup.restore_backup_zip(raw.getvalue())
     assert result == {"restored": ["user_alerts.json"], "skipped": [feedback.FILE_NAME]}
     assert storage.load_feedback_state() == original
+
+
+@pytest.mark.asyncio
+async def test_unreadable_local_feedback_does_not_block_restoring_other_files(backup_env, monkeypatch):
+    local_bytes = b"unreadable local feedback"
+    state = _snapshot()
+    storage.FEEDBACK_FILE.write_bytes(local_bytes)
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as archive:
+        archive.writestr(feedback.FILE_NAME, feedback.serialize(state))
+        archive.writestr("user_alerts.json", '{"enabled":false}')
+
+    read_bytes = Path.read_bytes
+
+    def read(path):
+        if path == storage.FEEDBACK_FILE:
+            raise PermissionError("test")
+        return read_bytes(path)
+
+    with monkeypatch.context() as reader:
+        reader.setattr(Path, "read_bytes", read)
+        result = await backup.restore_backup_zip(raw.getvalue())
+
+    assert result == {"restored": ["user_alerts.json"], "skipped": [feedback.FILE_NAME]}
+    assert (backup_env / "user_alerts.json").read_text() == '{"enabled":false}'
+    assert storage.FEEDBACK_FILE.read_bytes() == local_bytes
