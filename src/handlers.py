@@ -140,6 +140,7 @@ from favourites import (
     build_favourites_messages,
 )
 from feedback_delivery import prepare_broadcast_keyboard
+from feedback_state import FILE_NAME as FEEDBACK_FILE_NAME
 from feedback_state import FeedbackStateError
 from handlers_feedback import cancel_feedback_input
 from healthcheck import (
@@ -3442,6 +3443,8 @@ async def backup_receive(message: Message, state: FSMContext) -> None:
         lines.append("\n🚫 Список блокировок восстановлен.")
     if "facts.json" in restored:
         lines.append("\n💡 Дополнительный банк фактов восстановлен и активирован.")
+    if FEEDBACK_FILE_NAME in skipped:
+        lines.append("\n⚠️ Отклики подписчиков не восстановлены: файл в архиве повреждён или недоступен.")
     if skipped:
         lines.append(f"\n⏭️ Пропущено (вне белого списка/битые): {len(skipped)}")
     await _safe_delete(message.bot, message.chat.id, message.message_id)

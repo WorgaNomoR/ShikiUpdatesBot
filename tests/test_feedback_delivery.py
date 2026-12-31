@@ -52,6 +52,24 @@ def _row(ready, text=None):
     }
 
 
+def test_feedback_identity_survives_replay_without_reusing_a_journal_position():
+    recipient = {"membership": MEMBERSHIP, "attempts": []}
+    old = {
+        "seq": 1, "history_id": 100, "event_type": "completed", "score": None,
+        "title": {"russian": "Первый тайтл", "name": ""},
+    }
+    new = {**old, "history_id": 101, "title": {"russian": "Другой тайтл", "name": ""}}
+    first = delivery.prepare_keyboard("journal", old, recipient, 9, NOW)
+    replay = delivery.prepare_keyboard("journal", {**old, "seq": 3}, recipient, 9, NOW)
+    replacement = delivery.prepare_keyboard("journal", new, recipient, 9, NOW)
+
+    assert first == replay
+    assert first != replacement
+    assert sorted(event["title"] for event in storage.load_feedback_state()["events"].values()) == [
+        "Другой тайтл", "Первый тайтл",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_multiple_subscribers_one_summary_and_late_comment_edit():
     event = _event()

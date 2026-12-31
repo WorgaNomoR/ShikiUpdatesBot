@@ -1593,7 +1593,7 @@ async def test_send_backup_retries_transient_upload_with_fresh_file(
     bot.send_document.side_effect = _send_document
 
     assert await backup.send_backup(bot, "x") is True
-    build.assert_awaited_once_with()
+    build.assert_awaited_once_with(full_export=False, skipped_members=[])
     assert bot.send_document.await_count == 2
     assert documents[0] is not documents[1]
     assert backup._last_backup_sent_at is not None
@@ -1623,7 +1623,7 @@ async def test_send_backup_build_failure_is_not_retried(backup_env, monkeypatch)
     bot = AsyncMock()
 
     assert await backup.send_backup(bot, "x") is False
-    build.assert_awaited_once_with()
+    build.assert_awaited_once_with(full_export=False, skipped_members=[])
     bot.send_document.assert_not_awaited()
 
 

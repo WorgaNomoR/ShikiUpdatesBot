@@ -64,7 +64,7 @@ def prepare_keyboard(journal_id: str, event: dict, recipient: dict, user_id: int
     """Сохранить описание до запроса Telegram, без отдельной записи на получателя."""
     if event["event_type"] not in feedback.EVENT_LABELS or event["event_type"] == "broadcast":
         return None
-    key = feedback.event_key(journal_id, event["seq"])
+    key = feedback.event_key(journal_id, event["history_id"])
     first_possible = next(
         (
             int(attempt["at"]) for attempt in recipient["attempts"]

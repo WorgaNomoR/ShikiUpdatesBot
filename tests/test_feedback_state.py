@@ -5,6 +5,8 @@
 import io
 import json
 import zipfile
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -68,13 +70,48 @@ async def test_archive_contains_only_fresh_rows_and_restore_never_renews(
 
 
 @pytest.mark.asyncio
-async def test_damaged_feedback_archive_cannot_overwrite_authority(backup_env):
+@pytest.mark.parametrize("full_export", [False, True])
+@pytest.mark.parametrize("readable", [False, True])
+async def test_unavailable_feedback_does_not_block_backup(backup_env, monkeypatch, full_export, readable):
+    storage.save_stats_current(storage._empty_stats_current("2026-Q2"), strict=True)
+    damaged = b'{"events":'
+    storage.FEEDBACK_FILE.write_bytes(damaged)
+    real_open = Path.open
+
+    def open_file(path, *args, **kwargs):
+        if not readable and path == storage.FEEDBACK_FILE:
+            raise PermissionError("test")
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as reader:
+        reader.setattr(Path, "open", open_file)
+        bot = AsyncMock()
+        assert await backup.send_backup(bot, "Бэкап", full_export=full_export)
+    upload = bot.send_document.await_args.kwargs
+    assert "Отклики подписчиков пропущены" in upload["caption"]
+    with zipfile.ZipFile(io.BytesIO(upload["document"].data)) as archive:
+        assert archive.read("stats_current.json") == storage.STATS_CURRENT_FILE.read_bytes()
+        assert feedback.FILE_NAME not in archive.namelist()
+    assert storage.FEEDBACK_FILE.read_bytes() == damaged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["duplicate_key", "duplicate_member", "too_large"])
+async def test_damaged_feedback_archive_preserves_local_feedback_and_restores_healthy_files(backup_env, damage):
     original = _snapshot()
     storage.save_feedback_state(original)
     raw = io.BytesIO()
-    duplicate_version = '{"version":1,' + feedback.serialize(original)[1:]
+    valid = feedback.serialize(original)
     with zipfile.ZipFile(raw, "w") as archive:
-        archive.writestr(feedback.FILE_NAME, duplicate_version)
-    with pytest.raises(ValueError, match=feedback.FILE_NAME):
-        await backup.restore_backup_zip(raw.getvalue())
+        if damage == "duplicate_key":
+            archive.writestr(feedback.FILE_NAME, '{"version":1,' + valid[1:])
+        elif damage == "duplicate_member":
+            archive.writestr(feedback.FILE_NAME, valid)
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr(feedback.FILE_NAME, valid)
+        else:
+            archive.writestr(feedback.FILE_NAME, b" " * (feedback.MAX_BYTES + 1), zipfile.ZIP_DEFLATED)
+        archive.writestr("user_alerts.json", '{"enabled":false}')
+    result = await backup.restore_backup_zip(raw.getvalue())
+    assert result == {"restored": ["user_alerts.json"], "skipped": [feedback.FILE_NAME]}
     assert storage.load_feedback_state() == original

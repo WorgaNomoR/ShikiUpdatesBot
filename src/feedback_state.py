@@ -19,6 +19,7 @@ WINDOW = 7 * 86400
 REACTION_WAIT = 60
 COMMENT_WAIT = 15 * 60
 COALESCE = 10
+DELIVERY_RESERVE = 25  # Оставить время на пакетное обновление, обход очереди и запрос Telegram.
 COMMENT_LIMIT = 1000
 TITLE_LIMIT = 200
 NAME_LIMIT = 100
@@ -40,9 +41,9 @@ class FeedbackStateError(ValueError):
     """Файл или новое состояние откликов не прошли проверку."""
 
 
-def event_key(journal_id: str, seq: int) -> str:
+def event_key(journal_id: str, history_id: int) -> str:
     """Стабильный идентификатор события независимо от получателя и доставки."""
-    return hashlib.sha256(f"{journal_id}:{seq}".encode("ascii")).hexdigest()[:32]
+    return hashlib.sha256(f"history:{journal_id}:{history_id}".encode("ascii")).hexdigest()[:32]
 
 
 def _signature(payload: bytes, membership: str, user_id: int) -> bytes:
@@ -115,20 +116,38 @@ def active_input(state: dict, cid: str, now: int) -> str | None:
     """Найти сообщение, которого бот ещё ждёт от подписчика."""
     for key, event in state["events"].items():
         row = event["responses"].get(cid)
-        if row is not None and (row.get("input_until") or 0) > now:
+        if row is not None and now < min(row.get("input_until") or 0, row["until"] - DELIVERY_RESERVE):
             return key
     return None
+
+
+def _clear_input(row: dict, now: int) -> bool:
+    """Закрыть приглашение и вернуть признак готовой к отправке реакции."""
+    row.pop("input_until", None)
+    row["prompt"] = None
+    if row["ready"] > now:
+        row["ready"] = now
+        return True
+    return False
 
 
 def release_input(event: dict, row: dict, now: int) -> int:
     """Закрыть приглашение и снять ожидание с уже принятой реакции."""
     prompt = row["prompt"]
-    row.pop("input_until", None)
-    row["prompt"] = None
-    if row["ready"] > now:
-        row["ready"] = now
+    if _clear_input(row, now):
         mark_changed(event, now)
     return prompt
+
+
+def close_restored_inputs(state: dict, now: int) -> None:
+    """Вернуть принятые отклики без ожидания нового текста по архивному приглашению."""
+    for event in state["events"].values():
+        reschedule = False
+        for row in event["responses"].values():
+            if row["prompt"] is not None and _clear_input(row, now):
+                reschedule = True
+        if reschedule:
+            mark_changed(event, now)
 
 
 def parse(raw: bytes, *, profile: str, owner: int) -> dict:

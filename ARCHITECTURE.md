@@ -700,8 +700,11 @@ Evidence: [outbox transitions/reserve](tests/test_notification_outbox.py), [reci
 Eligible standalone history messages in personal subscriber chats receive buttons at dispatch.
 An ordinary single-unit plan may use its final source event, including a coalesced completion.
 Digests and split ordinary units carry no controls. The transport adds markup to a private copy
-of the frozen payload. One event key derives from journal identity and absolute seq. Before
-Telegram dispatch, its bounded title/kind/score are published independently of journal compaction.
+of the frozen payload. The event key combines journal identity with the original Shikimori history ID,
+so replay after restore preserves the key even when the local sequence changes. New keys use a distinct
+namespace from earlier test builds that used the local sequence. Earlier controls still address
+their original summaries until expiry. Before Telegram dispatch, the bounded title/kind/score
+are published independently of journal compaction.
 Broadcast confirmation reuses a UUID captured at preview, with one summary per broadcast.
 Broadcast feedback keeps no source text or caption in its subject.
 The preview, owner, groups and channels carry no feedback controls. A two-message sticker
@@ -726,8 +729,9 @@ supersedes earlier input; stored invitations from versions without an input dead
 reopened. Comment pages pack at most three complete HTML rows by visible UTF-16 length,
 including the profile links, copyable IDs, quoted comment text, title and pagination.
 
-A reaction starts a silent 60-second deadline. Opening the reply prompt before that deadline
-extends the wait to at most 15 minutes within the feedback window. A confirmed rejection
+A reaction starts a silent wait of up to 60 seconds. Opening the reply prompt before that deadline
+extends the wait to at most 15 minutes. Both waits end at least 25 seconds before the seven-day
+expiry, leaving a delivery window for feedback accepted near the end. A confirmed rejection
 of the invitation restores the previous deadline for that response. The invitation's Cancel
 button clears only its matching prompt, removes it from the chat and releases the saved
 reaction for delivery. Opening a fresh invitation later can update an existing summary. The independent single consumer publishes an attempt before Telegram and
@@ -743,10 +747,12 @@ ends. An older state without an attempt revision binds its current budget to the
 before the next change. A lost initial send response can cause a repeat before a summary
 address is confirmed.
 
-The optional v1 JSON member admits new content up to 3 MiB and reserves progress within a 4 MiB cap. Read and
-restore validate the same profile/owner-bound format. Both backup modes filter expired
-feedback; restore filters again under the state transaction and keeps absolute deadlines.
-Archives without the member preserve local state. Already delivered archives are snapshots.
+The optional v1 JSON member admits new content up to 3 MiB and reserves progress within a 4 MiB cap.
+Both backup modes filter expired feedback and warn the owner if an unreadable or damaged feedback
+file is omitted. Restore validates the same profile/owner-bound format, filters expired rows under
+the state transaction, and releases archived comment prompts for delivery. Accepted text and absolute
+expiry remain intact. Missing or invalid archived feedback preserves local feedback, and an invalid
+member is reported as skipped. Already delivered archives are snapshots.
 Feedback maintenance and delivery run independently of Shikimori polling.
 
 Evidence: [state and archive tests](tests/test_feedback_state.py), [summary delivery tests](tests/test_feedback_delivery.py),
@@ -1026,7 +1032,7 @@ Direct `/backup` commands, callbacks and import uploads independently enforce ow
 
 Full export covers the existing `DATA_DIR` composition, including rebuildable `stats_all` (with comments), `seen_ids`, `seen_favourites` and other diagnostic files. Both modes retain temporary-write, `.restore-*.tmp` descendant and unactivated progress-preparation exclusions; logs live outside `DATA_DIR`. Recovery manifest selection filters diagnostics before file counting, metadata checks and content reads. Their size, unreadability or member count cannot consume recovery budgets. Full export captures original bytes for diagnostics and other unchanged members. Both modes filter expired feedback from the captured feedback member. An exceeded archive limit rejects the whole archive. `BackupLimitError` carries only a fixed safe resource reason to the manual full-export flow; automatic backup failure remains `False` without acknowledgement. Separate filenames identify backup/export composition. History authority remains in the restorable journal; a later successful sync rebuilds current lists.
 
-Both operations freeze one sorted manifest and capture restorable members as immutable bytes under `restorable_state_transaction`. One dedicated single-worker executor performs manifest traversal and bounded chunk reads, keeping the event loop schedulable while restorable writers wait. Later-created files are outside that manifest. After release, full export reads diagnostic members with the same worker; recovery has none. Both compress only captured bytes. Diagnostics have no cross-file coherence promise; compression, Telegram attempts and sleeps never hold the state lock.
+Both operations freeze one sorted manifest and capture restorable members as immutable bytes under `restorable_state_transaction`. One dedicated single-worker executor performs manifest traversal and bounded chunk reads, keeping the event loop schedulable while restorable writers wait. Later-created files are outside that manifest. Feedback is an independent optional member and is read and validated separately before charging its bytes to the archive. A damaged or unreadable feedback member is omitted from both modes with a warning in the delivery caption. After release, full export reads diagnostic members with the same worker; recovery has none. Both compress only captured bytes. Diagnostics have no cross-file coherence promise; compression, Telegram attempts and sleeps never hold the state lock.
 
 | Boundary (inclusive) | Recovery / full export | Import |
 |---|---|---|
@@ -1039,7 +1045,7 @@ These fixed constants bound memory in every runtime mode. Manifest/read/compress
 
 ### Restore publication
 
-Import validates a complete candidate before publishing. Invalid facts/registry/alerts/feedback/history/progress reject it, as do current-quarter period/plan/projection validation errors and modern subscriber schedule/membership errors. Legacy subscriber/update schemas remain compatible. Other safely skippable invalid/unsupported members retain their existing rules. An invalid archived block-list rejects subscriber replacement; without that replacement, it can be skipped. Path/size/schema checks remain in the importer. Reconcile candidate/current subscribers against candidate/current block-list; an old archive must never resubscribe a blocked user.
+Import validates a complete candidate before publishing. Invalid facts/registry/alerts/history/progress reject it, as do current-quarter period/plan/projection validation errors and modern subscriber schedule/membership errors. A damaged optional feedback member is skipped, and valid feedback is published with archived input prompts closed. Legacy subscriber/update schemas remain compatible. Other safely skippable invalid/unsupported members retain their existing rules. An invalid archived block-list rejects subscriber replacement; without that replacement, it can be skipped. Path/size/schema checks remain in the importer. Reconcile candidate/current subscribers against candidate/current block-list; an old archive must never resubscribe a blocked user.
 
 All supported history/progress/outbox/notification-plan versions in the [format reference](#supported-state-formats-and-migration), including unfinished acquisition and complete prepared plans, use the same bounded strict parsers as disk reads. Coherent export captures admitted/staged history and activated progress under one transaction; legacy quarter imports preserve them. A journal member requires matching valid `stats_current` in that candidate and validated identity/cursors; malformed or incomplete recovery sets reject the entire import before publication. A bound quarter without its journal is also an incomplete new recovery archive. Legacy quarter archives without a journal/projection remain compatible and never delete/replace the local journal: their quarter receives an explicit `baseline_seq = applied_seq = local processed_seq`. Completed history is not reprojected; unfinished journal work survives and is projected into its source quarter on its next attempt. Event-time projections/revisions and v3 plans round-trip in the same current-quarter member; a mismatched journal prefix, revision binding or oversized future acknowledgement rejects the whole candidate before publication. An unrelated archive leaves the journal/quarter untouched. Restoring an older complete recovery set can roll progress back and replay notifications; callers reload journal authority instead of trusting old in-memory seen sets.
 

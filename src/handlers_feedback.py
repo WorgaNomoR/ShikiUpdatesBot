@@ -45,6 +45,7 @@ from utils import _subscriber_link
 _PROMPT = "Напиши комментарий одним сообщением."
 _DISABLED = "Владелец выключил приём откликов."
 _UNAVAILABLE = "Этот отклик недоступен."
+_EXPIRED = "Срок для отклика истёк."
 _PAGE_SIZE = 3
 _opening_prompts: set[str] = set()
 _VIEW = re.compile(r"[0-9a-f]{32}:[0-9]{1,6}")
@@ -97,11 +98,11 @@ async def feedback_callback(callback: CallbackQuery) -> None:
         await callback.answer(_UNAVAILABLE, show_alert=True)
         return
 
-    now = int(time.time())
     cid = str(actor.id)
     notice = _UNAVAILABLE
     discarded_prompt = None
     async with restorable_state_transaction():
+        now = int(time.time())
         membership = _membership(actor.id)
         claim = feedback.read_token(token, membership, actor.id, now) if membership else None
         state = load_feedback_state() if claim else None
@@ -117,8 +118,13 @@ async def feedback_callback(callback: CallbackQuery) -> None:
             current = event["responses"].get(cid)
             if current is not None:
                 until = min(until, current["until"])
+            input_cutoff = until - feedback.DELIVERY_RESERVE
             own_response = current is not None and current["membership"] == membership
-            available = action not in {"c", "k"} or own_response
+            if action != "k" and now >= input_cutoff:
+                available = False
+                notice = _EXPIRED
+            else:
+                available = action not in {"c", "k"} or own_response
             if available and action == "k":
                 available = current["prompt"] == message.message_id
                 if available:
@@ -144,7 +150,7 @@ async def feedback_callback(callback: CallbackQuery) -> None:
                             "emoji": index,
                             "name": actor.full_name.strip()[:feedback.NAME_LIMIT] or "Подписчик",
                             "text": None,
-                            "ready": min(now + feedback.REACTION_WAIT, until),
+                            "ready": min(now + feedback.REACTION_WAIT, input_cutoff),
                             "until": until,
                             "prompt": None,
                             "membership": membership,
@@ -152,6 +158,7 @@ async def feedback_callback(callback: CallbackQuery) -> None:
                         event["responses"][cid] = current
                     else:
                         current["emoji"] = index
+                        current["ready"] = min(current["ready"], input_cutoff)
                     feedback.mark_changed(event, now, pending_until=current["ready"])
                     save_feedback_state(state, admission=True)
 
@@ -192,23 +199,23 @@ async def _open_prompt(
     message: Message, key: str, cid: str, token: str, snapshot: dict, generation: int,
 ) -> None:
     """Открыть ограниченный по времени ввод сообщения для одного отклика."""
-    now = int(time.time())
     user_id = int(cid)
     previous_ready = None
     async with restorable_state_transaction():
+        now = int(time.time())
         state = load_feedback_state()
         event = state["events"].get(key)
         current = event["responses"].get(cid) if event else None
         if (
             current != snapshot
             or not state["enabled"]
-            or current["until"] <= now
+            or current["until"] - feedback.DELIVERY_RESERVE <= now
             or (current.get("input_until") or 0) > now
             or restorable_restore_generation() != generation
             or _membership(user_id) != current["membership"]
         ):
             return
-        input_until = min(now + feedback.COMMENT_WAIT, current["until"])
+        input_until = min(now + feedback.COMMENT_WAIT, current["until"] - feedback.DELIVERY_RESERVE)
         if now < current["ready"] < input_until and current["text"] is None:
             previous_ready = current["ready"]
             current["ready"] = input_until
@@ -297,12 +304,12 @@ async def feedback_comment(message: Message) -> None:
     actor = message.from_user
     if actor is None or message.chat.type != "private" or message.chat.id != actor.id:
         return
-    now = int(time.time())
     text = (message.text or "").strip()
     notice = _UNAVAILABLE
     prompt = None
     cid = str(actor.id)
     async with restorable_state_transaction():
+        now = int(time.time())
         membership = _membership(actor.id)
         if membership:
             state = load_feedback_state()

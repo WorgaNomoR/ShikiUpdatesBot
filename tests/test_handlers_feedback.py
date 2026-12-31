@@ -19,6 +19,10 @@ import feedback_delivery as delivery
 import feedback_state as feedback
 import handlers_feedback as handlers
 import storage
+from backup import (
+    _build_backup_zip,
+    restore_backup_zip,
+)
 
 NOW = 1_800_000_000
 USER = 99
@@ -45,7 +49,7 @@ def feedback_flow(backup_env, monkeypatch):
     membership = storage.notification_memberships()[USER]
     key = feedback.event_key("journal", 1)
     source = {
-        "seq": 1, "event_type": "completed", "score": 9,
+        "seq": 1, "history_id": 1, "event_type": "completed", "score": 9,
         "title": {"russian": "Фрирен", "name": "Frieren"},
     }
     keypad = delivery.prepare_keyboard("journal", source, {"membership": membership, "attempts": []}, USER, NOW)
@@ -106,6 +110,57 @@ async def test_prompt_extends_silent_wait_and_accepts_plain_text(feedback_flow):
     assert flow.row() is None
     keyboard = flow.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
     assert [button.style for button in keyboard[0]] == [None, None, None]
+
+
+@pytest.mark.asyncio
+async def test_restoring_feedback_does_not_reopen_a_cancelled_prompt(feedback_flow):
+    flow = feedback_flow
+    await handlers.feedback_callback(flow.callback("r1"))
+    await handlers.feedback_callback(flow.callback("c"))
+    archive, _ = await _build_backup_zip()
+    flow.clock[0] += 5
+    await handlers.feedback_callback(flow.callback("k", source=_message(42)))
+
+    await restore_backup_zip(archive)
+
+    row = flow.row()
+    assert row["emoji"] == 1
+    assert row["ready"] == flow.clock[0]
+    assert row["prompt"] is None and row.get("input_until") is None
+    message = _message(43)
+    message.from_user = flow.actor
+    assert not await handlers.pending_feedback_text(message)
+    bot = AsyncMock()
+    bot.send_message.return_value = SimpleNamespace(message_id=185)
+    await delivery.deliver_summary(bot, now=flow.clock[0])
+    assert "🤨 1" in bot.send_message.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_final_minute_shortens_wait_and_leaves_time_for_delivery(feedback_flow):
+    flow = feedback_flow
+    until = NOW + feedback.WINDOW
+    flow.clock[0] = until - 30
+    await handlers.feedback_callback(flow.callback("r1"))
+    await handlers.feedback_callback(flow.callback("c"))
+    assert flow.row()["ready"] == until - 25
+    assert flow.row()["input_until"] == until - 25
+    bot = AsyncMock()
+    bot.send_message.return_value = SimpleNamespace(message_id=185)
+    await delivery.deliver_summary(bot, now=until - 1)
+    assert "🤨 1" in bot.send_message.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_reaction_too_close_to_expiry_is_not_confirmed(feedback_flow):
+    flow = feedback_flow
+    flow.clock[0] = NOW + feedback.WINDOW - 5
+    reaction = flow.callback("r1")
+    await handlers.feedback_callback(reaction)
+
+    reaction.answer.assert_awaited_once_with("Срок для отклика истёк.", show_alert=True)
+    assert flow.row() is None
+    flow.message.edit_reply_markup.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -192,7 +247,7 @@ async def test_disabled_feedback_refuses_old_controls_and_keeps_accepted_reactio
     assert delivery.prepare_keyboard(
         "journal",
         {
-            "seq": 1, "event_type": "completed", "score": 9,
+            "seq": 1, "history_id": 1, "event_type": "completed", "score": 9,
             "title": {"russian": "Фрирен", "name": "Frieren"},
         },
         {"attempts": [], "membership": flow.membership},

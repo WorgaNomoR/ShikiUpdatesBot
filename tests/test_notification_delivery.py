@@ -1346,8 +1346,9 @@ async def test_standalone_feedback_controls_bind_source_recipient_and_first_poss
     assert "reply_markup" in first_calls[20]
     token = first_calls[10]["reply_markup"].inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
     lease = storage.notification_memberships()[10]
-    journal_id = storage.load_event_journal()["journal_id"]
-    key = feedback_state.event_key(journal_id, 2 if coalesced else 1)
+    journal = storage.load_event_journal()
+    source = journal["events"][1 if coalesced else 0]
+    key = feedback_state.event_key(journal["journal_id"], source["history_id"])
     assert feedback_state.read_token(token, lease, 10, int(outbox_env[0])) == (key, cutoff)
 
     outbox_env[0] += 60
