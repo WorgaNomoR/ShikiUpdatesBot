@@ -92,6 +92,43 @@ async def test_planned_and_started_feedback_delivers_labelled_summary(kind, labe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("response_count", [3, 4])
+async def test_summary_lists_subscribers_only_for_small_totals(response_count):
+    event = _event()
+    ready = event["due"]
+    event.update(kind="broadcast", score=None)
+    event["responses"] = {
+        str(user): {**_row(ready), "name": f"<Подписчик {user}>", "emoji": (user - 1) % 3}
+        for user in range(1, response_count + 1)
+    }
+    event["responses"]["98"] = _row(ready + 1)
+    event["responses"]["99"] = {**_row(ready - 1), "until": ready}
+    state = storage.load_feedback_state()
+    state["events"][KEY] = event
+    storage.save_feedback_state(state)
+    bot = AsyncMock()
+    bot.send_message.return_value = SimpleNamespace(message_id=185)
+
+    await delivery.deliver_summary(bot, now=ready)
+
+    sent = bot.send_message.await_args
+    text = sent.args[1]
+    markup = sent.kwargs["reply_markup"]
+    if response_count == 3:
+        assert text.endswith(
+            '\n\n🔥 1 · <a href="tg://user?id=1">&lt;Подписчик 1&gt;</a> (<code>1</code>)'
+            '\n🤨 1 · <a href="tg://user?id=2">&lt;Подписчик 2&gt;</a> (<code>2</code>)'
+            '\n👎 1 · <a href="tg://user?id=3">&lt;Подписчик 3&gt;</a> (<code>3</code>)'
+        )
+        assert markup is None
+    else:
+        assert text.endswith("\n\n🔥 2 · 🤨 1 · 👎 1")
+        button = markup.inline_keyboard[0][0]
+        assert button.text == "👥 Кто откликнулся"
+        assert button.callback_data == f"feedback:v:{KEY}:0"
+
+
+@pytest.mark.asyncio
 async def test_multiple_subscribers_one_summary_and_late_comment_edit():
     event = _event()
     ready = event["due"]
@@ -116,7 +153,7 @@ async def test_multiple_subscribers_one_summary_and_late_comment_edit():
     await delivery.deliver_summary(bot, now=ready + feedback.COALESCE + 1)
     bot.send_message.assert_awaited_once()
     assert bot.edit_message_text.await_args.kwargs["message_id"] == 185
-    assert bot.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "💬 Комментарии · 1"
+    assert bot.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "👥 Кто откликнулся · 💬 1"
 
 
 @pytest.mark.asyncio

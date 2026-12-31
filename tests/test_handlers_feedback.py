@@ -20,9 +20,11 @@ from aiogram.exceptions import (
 )
 from aiogram.methods import (
     AnswerCallbackQuery,
+    DeleteMessage,
     SendMessage,
 )
 from aiogram.types import (
+    InlineKeyboardMarkup,
     Message,
     Update,
 )
@@ -446,17 +448,87 @@ async def test_thousand_characters_fit_and_over_limit_keeps_prompt(feedback_flow
     assert flow.row()["text"] == reply.text
 
 
-def test_comment_pages_preserve_whole_unicode_rows_and_stay_under_telegram_limit():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_delete", [True, False])
+async def test_owner_can_page_through_all_ready_reactions_and_return_to_summary(feedback_flow, can_delete):
+    flow = feedback_flow
+    owner = SimpleNamespace(id=handlers.OWNER_ID)
+    await flow.click(flow.callback("r1"))
+    flow.clock[0] += 60
+    row = flow.row()
+    state = storage.load_feedback_state()
+    event = state["events"][flow.key]
+    event.update(message=185, kind="broadcast", score=None)
+    event["responses"] = {
+        str(cid): {**row, "name": f"Подписчик {cid}", "text": "Хороший <тайтл>" if cid == 1 else None}
+        for cid in range(1, 7)
+    }
+    event["responses"]["7"] = {**row, "name": "Ждём", "ready": flow.clock[0] + 1}
+    event["responses"]["8"] = {**row, "name": "Просрочен", "until": flow.clock[0]}
+    storage.save_feedback_state(state)
+    summary = _message(185, chat_id=owner.id)
+    open_data = f"feedback:v:{flow.key}:0"
+
+    subscriber = flow.callback("v", data=open_data)
+    await flow.click(subscriber)
+    subscriber.answer.assert_awaited_once_with("Этот отклик недоступен.", show_alert=True)
+    flow.message.answer.assert_not_awaited()
+
+    summary.reply_markup = InlineKeyboardMarkup(inline_keyboard=[[delivery.responses_button(flow.key)]])
+    await flow.click(flow.callback("v", source=summary, user=owner, data=open_data))
+    first = summary.answer.await_args
+    assert first.args[0].startswith("<b>Отклики на рассылку · 1/2</b>")
+    assert first.args[0].count("🤨 ") == 5
+    assert "(<code>5</code>)" in first.args[0]
+    assert "(<code>6</code>)" not in first.args[0]
+    assert "<blockquote>Хороший &lt;тайтл&gt;</blockquote>" in first.args[0]
+    assert first.kwargs["reply_parameters"].message_id == summary.message_id
+
+    details = _message(42, chat_id=owner.id)
+    details.reply_markup = first.kwargs["reply_markup"]
+    next_page = details.reply_markup.inline_keyboard[0][0]
+    await flow.click(flow.callback("v", source=details, user=owner, data=next_page.callback_data))
+    last = details.edit_text.await_args
+    assert last.args[0].startswith("<b>Отклики на рассылку · 2/2</b>")
+    assert "(<code>6</code>)" in last.args[0]
+    assert "(<code>7</code>)" not in last.args[0] and "(<code>8</code>)" not in last.args[0]
+
+    details.reply_markup = last.kwargs["reply_markup"]
+    back = details.reply_markup.inline_keyboard[-1][0]
+    assert back.text == "← К сводке"
+    wrong_message = flow.callback("b", source=summary, user=owner, data=back.callback_data)
+    await flow.click(wrong_message)
+    wrong_message.answer.assert_awaited_once_with("Этот отклик недоступен.", show_alert=True)
+    wrong_message.bot.delete_message.assert_not_awaited()
+    close = flow.callback("b", source=details, user=owner, data=back.callback_data)
+    if not can_delete:
+        close.bot.delete_message.side_effect = TelegramBadRequest(
+            method=DeleteMessage(chat_id=owner.id, message_id=details.message_id),
+            message="Bad Request: message can't be deleted",
+        )
+    await flow.click(close)
+    close.answer.assert_awaited_once_with()
+    close.bot.delete_message.assert_awaited_once_with(owner.id, details.message_id)
+    if not can_delete:
+        assert details.edit_text.await_args.args == ("Список откликов закрыт.",)
+        assert details.edit_text.await_args.kwargs["reply_markup"] is None
+    summary.edit_text.assert_not_awaited()
+
+
+def test_response_pages_preserve_whole_unicode_rows_and_stay_under_telegram_limit():
     from report_model import telegram_text_length
 
-    heading = "Комментарии к «" + "🎬" * 200 + "»\n"
-    rows = [(i, "🎬" * 100, emoji * 1000) for i, emoji in enumerate(("😀", "🔥", "📕", "🌠"), 1)]
-    rows.extend([(99, "<Лена>", "Хороший <тайтл>")] * 3)
-    pages = handlers._comment_pages(heading, rows)
+    heading = "Отклики на «" + "🎬" * 200 + "»"
+    rows = [
+        (str(i), {"emoji": 0, "name": "🎬" * 100, "text": emoji * 1000})
+        for i, emoji in enumerate(("😀", "🔥", "📕", "🌠"), 1)
+    ]
+    rows.extend((str(i), {"emoji": 2, "name": "<Лена>", "text": "Хороший <тайтл>"}) for i in range(99, 104))
+    pages = handlers._response_pages(heading, rows)
     assert len(pages) == 5
     for index, page in enumerate(pages, start=1):
         visible = unescape(re.sub(r"<[^>]*>", "", page))
-        assert telegram_text_length(f"{heading}{index}/{len(pages)}\n\n{visible}") <= 4096
+        assert telegram_text_length(f"{heading} · {index}/{len(pages)}\n\n{visible}") <= 4096
     rendered = "\n\n".join(pages)
     assert '<a href="tg://user?id=99">&lt;Лена&gt;</a> (<code>99</code>)' in rendered
     assert "(<code>99</code>)\n<blockquote>Хороший &lt;тайтл&gt;</blockquote>" in rendered

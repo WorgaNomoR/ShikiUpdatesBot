@@ -12,6 +12,8 @@ import struct
 from collections import Counter
 from html import escape
 
+from utils import _subscriber_link
+
 FILE_NAME = "subscriber_feedback.json"
 MAX_BYTES = 4 * 1024 * 1024
 ADMISSION_BYTES = 3 * 1024 * 1024
@@ -24,6 +26,7 @@ COMMENT_LIMIT = 1000
 TITLE_LIMIT = 200
 NAME_LIMIT = 100
 REACTIONS = ("🔥", "🤨", "👎")
+SUMMARY_PREVIEW_LIMIT = 3
 EVENT_LABELS = {
     "planned": "Добавление в планы",
     "watching": "Начало просмотра или чтения",
@@ -254,17 +257,30 @@ def mark_changed(event: dict, now: int, *, pending_until: int | None = None) -> 
     event["due"] = due
 
 
-def summary(event: dict, now: int) -> tuple[str, int]:
-    rows = [row for row in event["responses"].values() if row["ready"] <= now < row["until"]]
-    counts = Counter(row["emoji"] for row in rows)
-    comments = sum(row["text"] is not None for row in rows)
+def ready_responses(event: dict, now: int) -> list[tuple[str, dict]]:
+    return [(cid, row) for cid, row in event["responses"].items() if row["ready"] <= now < row["until"]]
+
+
+def summary(event: dict, now: int) -> tuple[str, int, int]:
+    rows = ready_responses(event, now)
+    counts = Counter(row["emoji"] for _, row in rows)
+    comments = sum(row["text"] is not None for _, row in rows)
     label = EVENT_LABELS[event["kind"]]
     score = f" · {event['score']}/10" if event["score"] is not None else ""
-    reactions = " · ".join(f"{emoji} {counts[i]}" for i, emoji in enumerate(REACTIONS) if counts[i])
+    groups = []
+    for i, emoji in enumerate(REACTIONS):
+        if not counts[i]:
+            continue
+        group = f"{emoji} {counts[i]}"
+        if len(rows) <= SUMMARY_PREVIEW_LIMIT:
+            names = ", ".join(_subscriber_link(int(cid), row["name"]) for cid, row in rows if row["emoji"] == i)
+            group += f" · {names}"
+        groups.append(group)
+    reactions = ("\n" if len(rows) <= SUMMARY_PREVIEW_LIMIT else " · ").join(groups)
     if not reactions:
         reactions = "Активных откликов пока нет."
     if event["kind"] == "broadcast":
         heading = "<b>Отклики на рассылку</b>"
     else:
         heading = f"<b>Отклики на «{escape(event['title'])}»</b>\n{label}{score}"
-    return f"{heading}\n\n{reactions}", comments
+    return f"{heading}\n\n{reactions}", len(rows), comments
