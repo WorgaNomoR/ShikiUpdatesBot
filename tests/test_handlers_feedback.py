@@ -5,7 +5,10 @@
 import asyncio
 import re
 from functools import partial
-from html import unescape
+from html import (
+    escape,
+    unescape,
+)
 from itertools import count
 from types import SimpleNamespace
 from unittest.mock import (
@@ -468,6 +471,11 @@ async def test_owner_can_page_through_all_ready_reactions_and_return_to_summary(
     storage.save_feedback_state(state)
     summary = _message(185, chat_id=owner.id)
     open_data = f"feedback:v:{flow.key}:0"
+    expected_entries = [
+        f'🤨 <a href="tg://user?id={cid}">Подписчик {cid}</a> (<code>{cid}</code>)'
+        for cid in range(1, 7)
+    ]
+    expected_entries[0] += "\n<blockquote>Хороший &lt;тайтл&gt;</blockquote>"
 
     subscriber = flow.callback("v", data=open_data)
     await flow.click(subscriber)
@@ -478,9 +486,7 @@ async def test_owner_can_page_through_all_ready_reactions_and_return_to_summary(
     await flow.click(flow.callback("v", source=summary, user=owner, data=open_data))
     first = summary.answer.await_args
     assert first.args[0].startswith("<b>Отклики на рассылку · 1/2</b>")
-    assert first.args[0].count("🤨 ") == 5
-    assert re.findall(r"\(<code>(\d+)</code>\)", first.args[0]) == ["1", "2", "3", "4", "5"]
-    assert "<blockquote>Хороший &lt;тайтл&gt;</blockquote>" in first.args[0]
+    assert first.args[0].split("\n\n")[1:] == expected_entries[:5]
     assert first.kwargs["reply_parameters"].message_id == summary.message_id
 
     details = _message(42, chat_id=owner.id)
@@ -489,7 +495,7 @@ async def test_owner_can_page_through_all_ready_reactions_and_return_to_summary(
     await flow.click(flow.callback("v", source=details, user=owner, data=next_page.callback_data))
     last = details.edit_text.await_args
     assert last.args[0].startswith("<b>Отклики на рассылку · 2/2</b>")
-    assert re.findall(r"\(<code>(\d+)</code>\)", last.args[0]) == ["6"]
+    assert last.args[0].split("\n\n")[1:] == expected_entries[5:]
 
     details.reply_markup = last.kwargs["reply_markup"]
     back = details.reply_markup.inline_keyboard[-1][0]
@@ -530,8 +536,9 @@ def test_response_pages_preserve_whole_unicode_rows_and_stay_under_telegram_limi
     rendered = "\n\n".join(pages)
     assert re.findall(r"\(<code>(\d+)</code>\)", rendered) == [cid for cid, _ in rows]
     assert '<a href="tg://user?id=99">&lt;Лена&gt;</a> (<code>99</code>)' in rendered
-    assert "(<code>99</code>)\n<blockquote>Хороший &lt;тайтл&gt;</blockquote>" in rendered
-    assert all(emoji * 1000 in rendered for emoji in ("😀", "🔥", "📕", "🌠"))
+    for cid, row in rows:
+        entry = f"(<code>{cid}</code>)\n<blockquote>{escape(row['text'])}</blockquote>"
+        assert any(entry in page for page in pages)
 
 
 @pytest.mark.asyncio
