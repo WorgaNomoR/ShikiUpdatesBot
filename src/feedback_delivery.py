@@ -144,7 +144,7 @@ def _prepare_personal_keyboard(
         return None
 
 
-def comment_button(key: str, page: int = 0, label: str = "Посмотреть комментарии") -> InlineKeyboardButton:
+def responses_button(key: str, page: int = 0, label: str = "👥 Кто откликнулся") -> InlineKeyboardButton:
     return InlineKeyboardButton(text=label, callback_data=f"{CALLBACK_PREFIX}v:{key}:{page}")
 
 
@@ -188,12 +188,16 @@ async def deliver_summary(bot, *, now: int | None = None, cleanup: bool = False)
         )
         save_feedback_state(state)
         generation = restorable_restore_generation()
-        message, count = feedback.summary(event, now)
+        message, count, comments = feedback.summary(event, now)
 
-    markup = (
-        InlineKeyboardMarkup(inline_keyboard=[[comment_button(key, label=f"💬 Комментарии · {count}")]])
-        if count else None
-    )
+    label = None
+    if count > feedback.SUMMARY_PREVIEW_LIMIT:
+        label = "👥 Кто откликнулся"
+        if comments:
+            label += f" · 💬 {comments}"
+    elif comments:
+        label = f"💬 Комментарии · {comments}"
+    markup = InlineKeyboardMarkup(inline_keyboard=[[responses_button(key, label=label)]]) if label else None
 
     async def send():
         if target is None:

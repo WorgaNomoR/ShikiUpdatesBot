@@ -68,7 +68,7 @@ Project imports form an acyclic graph. Keep orchestration above reusable domain,
 | [notification_outbox.py](src/notification_outbox.py) | Pure versioned recipient obligations, frozen digest plans, terminal summaries, completed-prefix retention, membership validation, retry/expiry transitions and capacity reserve; uses `source_history` and `catchup_digest`, with no runtime imports. |
 | [catchup_digest.py](src/catchup_digest.py) | Pure lossless ordinary-HTML digest rendering, safe HTML/UTF-16 validation and continuation; uses only `report_model` helpers and stdlib. |
 | [notification_delivery.py](src/notification_delivery.py) | Independent bounded journal-notification consumer over storage and Telegram outcomes; owns durable per-recipient attempts/acknowledgements. |
-| [feedback_state.py](src/feedback_state.py), [feedback_delivery.py](src/feedback_delivery.py), [handlers_feedback.py](src/handlers_feedback.py) | Bounded feedback format and authenticated personal controls; owner summary consumer; Telegram reaction, reply and comment-list entrypoints. |
+| [feedback_state.py](src/feedback_state.py), [feedback_delivery.py](src/feedback_delivery.py), [handlers_feedback.py](src/handlers_feedback.py) | Bounded feedback format and authenticated personal controls; owner summary consumer; Telegram reaction, reply and response-list entrypoints. |
 | [achievement_state.py](src/achievement_state.py), [achievement_messages.py](src/achievement_messages.py), [achievement_metadata.py](src/achievement_metadata.py) | Pure strict source/state/import schemas, monotonic earned-level deduplication and frozen owner plans; safe ordinary presentation and an optional exact-tier profile-page label/issuance-criterion parser. Uses outbox policy helpers and HTML boundaries, with no runtime imports. |
 | [achievement_plans.py](src/achievement_plans.py) | Shared strict frozen owner-plan/attempt schema, bounded JSON and capacity reserve; no award catalog or runtime imports. |
 | [achievement_delivery.py](src/achievement_delivery.py) | Shikimori source capture and shared bounded owner-plan consumer over storage/Telegram; source profile guards remain independent. |
@@ -697,8 +697,9 @@ Evidence: [outbox transitions/reserve](tests/test_notification_outbox.py), [reci
 
 ### Subscriber feedback
 
-Eligible standalone history messages in personal subscriber chats receive buttons at dispatch.
-An ordinary single-unit plan may use its final source event, including a coalesced completion.
+Standalone history messages in personal subscriber chats receive buttons at dispatch for
+`planned`, `watching`, `completed`, `dropped`, `score_set` and `score_changed`.
+An ordinary single-unit plan uses its final source event, including a coalesced start or completion.
 Digests and split ordinary units carry no controls. The transport adds markup to a private copy
 of the frozen payload. The event key combines journal identity with the original Shikimori history ID,
 so replay after restore preserves the key even when the local sequence changes. New keys use a distinct
@@ -726,14 +727,23 @@ Explicit set and remove actions make retries of the same button idempotent. One 
 invitation per subscriber accepts an ordinary private message of up to 1,000 characters.
 Per-message keyboard edits serialize and read the current selection before sending.
 Telegram callback acknowledgement is best-effort. An expired acknowledgement leaves
-accepted actions free to update the keyboard, open or close input, or display comments.
+accepted actions free to update the keyboard, open or close input, or display responses.
 The explicit comment click records the Telegram update ID and input deadline before sending
 the invitation. Concurrent text waits for the send to settle and must follow the click and
 any confirmed prompt ID. An uncertain send preserves that bounded authorization. A confirmed
 rejection closes it. A newer invitation supersedes earlier input, and cancellation binds to
 the request or to the message ID for older prompts. Stored invitations from versions without
-an input deadline can be reopened. Comment pages pack at most three complete HTML rows by visible UTF-16 length,
-including the profile links, copyable IDs, quoted comment text, title and pagination.
+an input deadline can be reopened.
+
+Summaries and details select the same ready, unexpired responses. A summary with at most
+three responses lists subscriber profile links and copyable IDs next to each reaction count.
+Larger summaries use counts with one button for the full list. Small summaries with comments
+and earlier comment buttons also open that list. Each page packs up to five complete entries
+with their reaction, identity and optional quoted comment, counting visible UTF-16 units
+including the title and page indicator. The list opens in a separate reply to the summary.
+Pagination edits that reply, and the return button dismisses it without racing summary edits.
+Only the owner can open the list, navigate or dismiss it in the private chat.
+Delivered summaries remain in the owner's chat after the underlying responses expire.
 
 A reaction starts a silent wait of up to 60 seconds. Opening the reply prompt before that deadline
 extends the wait to at most 15 minutes. Both waits end at least 25 seconds before the seven-day
@@ -742,7 +752,7 @@ of the invitation restores the previous deadline for that response. The invitati
 button clears only its matching prompt, removes it from the chat and releases the saved
 reaction for delivery. Opening a fresh invitation later can update an existing summary. The independent single consumer publishes an attempt before Telegram and
 acknowledges against the restore generation and target lease after it. Later reactions and
-comments coalesce into edits. Only the owner can open the private paginated view. Removing
+comments coalesce into edits. Removing
 the final response updates a known summary to empty. If Telegram confirms the summary is
 missing, clear its address and schedule a replacement for any remaining responses.
 Other confirmed rejections preserve the delivery deadline of a newer revision queued
@@ -754,6 +764,7 @@ before the next change. A lost initial send response can cause a repeat before a
 address is confirmed.
 
 The optional v1 JSON member admits new content up to 3 MiB and reserves progress within a 4 MiB cap.
+Feedback containing `planned` or `watching` subjects requires v1.25.0 or later.
 Both backup modes filter expired feedback and warn the owner if an unreadable or damaged feedback
 file is omitted. Restore validates the same profile/owner-bound format, filters expired rows under
 the state transaction, and releases archived comment prompts for delivery. Accepted text and absolute

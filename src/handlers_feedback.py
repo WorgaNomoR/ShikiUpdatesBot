@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026  WorgaNomoR
-"""Личные реакции, ответы на приглашение и просмотр комментариев владельцем."""
+"""Личные реакции, ответы на приглашение и просмотр откликов владельцем."""
 
 import asyncio
 import re
@@ -15,6 +15,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    ReplyParameters,
     Update,
 )
 
@@ -22,8 +23,8 @@ import feedback_state as feedback
 from config import OWNER_ID
 from feedback_delivery import (
     CALLBACK_PREFIX,
-    comment_button,
     reaction_keyboard,
+    responses_button,
 )
 from report_model import (
     TELEGRAM_TEXT_LIMIT,
@@ -48,7 +49,7 @@ _PROMPT = "Напиши комментарий одним сообщением."
 _DISABLED = "Владелец выключил приём откликов."
 _UNAVAILABLE = "Этот отклик недоступен."
 _EXPIRED = "Срок для отклика истёк."
-_PAGE_SIZE = 3
+_PAGE_SIZE = 5
 _opening_prompts: dict[str, asyncio.Event] = {}
 _reaction_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 _VIEW = re.compile(r"[0-9a-f]{32}:[0-9]{1,6}")
@@ -104,7 +105,10 @@ async def feedback_callback(callback: CallbackQuery, event_update: Update) -> No
         return
     action, _, token = (callback.data or "").removeprefix(CALLBACK_PREFIX).partition(":")
     if action == "v":
-        await _show_comments(callback, token)
+        await _show_responses(callback, token)
+        return
+    if action == "b":
+        await _close_responses(callback)
         return
     cancellation = _CANCEL.fullmatch(token) if action == "k" else None
     if cancellation:
@@ -402,15 +406,22 @@ async def feedback_comment(message: Message, event_update: Update) -> None:
     await message.answer(notice)
 
 
-def _comment_pages(heading: str, rows: list[tuple[int, str, str]]) -> list[str]:
-    """Уложить до трёх целых комментариев в фактический лимит Telegram."""
-    budget = TELEGRAM_TEXT_LIMIT - telegram_text_length(heading) - 2 * len(str(len(rows))) - 3
+def _response_pages(heading: str, rows: list[tuple[str, dict]]) -> list[str]:
+    """Посчитать запас на заголовок, номер страницы и два перевода строки."""
+    largest_page = len(rows)
+    budget = TELEGRAM_TEXT_LIMIT - telegram_text_length(f"{heading} · {largest_page}/{largest_page}\n\n")
     pages: list[str] = []
     entries: list[str] = []
     size = 0
-    for user_id, name, text in rows:
-        entry = f"{_subscriber_link(user_id, name)}\n<blockquote>{escape(text)}</blockquote>"
-        length = telegram_text_length(f"{name} ({user_id})\n{text}")
+    for cid, row in rows:
+        emoji = feedback.REACTIONS[row["emoji"]]
+        name, text = row["name"], row["text"]
+        entry = f"{emoji} {_subscriber_link(int(cid), name)}"
+        visible = f"{emoji} {name} ({cid})"
+        if text is not None:
+            entry += f"\n<blockquote>{escape(text)}</blockquote>"
+            visible += f"\n{text}"
+        length = telegram_text_length(visible)
         if entries and (len(entries) == _PAGE_SIZE or size + 2 + length > budget):
             pages.append("\n\n".join(entries))
             entries = []
@@ -422,7 +433,7 @@ def _comment_pages(heading: str, rows: list[tuple[int, str, str]]) -> list[str]:
     return pages
 
 
-async def _show_comments(callback: CallbackQuery, token: str) -> None:
+async def _show_responses(callback: CallbackQuery, token: str) -> None:
     if callback.from_user.id != OWNER_ID or not _VIEW.fullmatch(token):
         await callback.answer(_UNAVAILABLE, show_alert=True)
         return
@@ -431,42 +442,50 @@ async def _show_comments(callback: CallbackQuery, token: str) -> None:
     now = int(time.time())
     async with restorable_state_transaction():
         event = load_feedback_state()["events"].get(key)
-        if event is None or event["until"] <= now:
-            awaitable = None
-        else:
-            rows = [
-                (int(cid), row["name"], row["text"])
-                for cid, row in event["responses"].items()
-                if row["text"] is not None and now < row["until"]
-            ]
-            heading = (
-                "Комментарии к рассылке\n"
-                if event["kind"] == "broadcast"
-                else f"Комментарии к «{event['title']}»\n"
-            )
-            pages = _comment_pages(heading, rows)
-            total = len(pages)
-            if page >= total:
-                awaitable = None
-            else:
-                page_label = f"{page + 1}/{total}\n" if total > 1 else ""
-                text = f"<b>{escape(heading.rstrip())}</b>\n{page_label}\n{pages[page]}"
-                buttons = [
-                    comment_button(key, adjacent, label)
-                    for adjacent, label in ((page - 1, "← Назад"), (page + 1, "Дальше →"))
-                    if 0 <= adjacent < total
-                ]
-                markup = InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
-                awaitable = (text, markup, event["message"] == callback.message.message_id)
-    if awaitable is None:
-        await callback.answer("Комментарии недоступны.", show_alert=True)
+    rows = feedback.ready_responses(event, now) if event else []
+    if not rows:
+        await callback.answer("Отклики недоступны.", show_alert=True)
         return
-    text, markup, from_summary = awaitable
+
+    heading = "Отклики на рассылку" if event["kind"] == "broadcast" else f"Отклики на «{event['title']}»"
+    pages = _response_pages(heading, rows)
+    total = len(pages)
+    page = min(page, total - 1)
+    page_label = f" · {page + 1}/{total}" if total > 1 else ""
+    text = f"<b>{escape(heading)}{page_label}</b>\n\n{pages[page]}"
+    navigation = [
+        responses_button(key, adjacent, label)
+        for adjacent, label in ((page - 1, "← Предыдущая"), (page + 1, "Следующая →"))
+        if 0 <= adjacent < total
+    ]
+    buttons = [navigation] if navigation else []
+    buttons.append([InlineKeyboardButton(text="← К сводке", callback_data=f"{CALLBACK_PREFIX}b:{key}")])
+    markup = InlineKeyboardMarkup(inline_keyboard=buttons)
     await _acknowledge_callback(callback)
-    if from_summary:
-        await callback.message.answer(text, parse_mode="HTML", reply_markup=markup)
+    if event["message"] == callback.message.message_id:
+        await callback.message.answer(
+            text, parse_mode="HTML", reply_markup=markup,
+            reply_parameters=ReplyParameters(message_id=callback.message.message_id, allow_sending_without_reply=True),
+        )
     else:
         try:
             await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except TelegramAPIError:
+            pass
+
+
+async def _close_responses(callback: CallbackQuery) -> None:
+    markup = callback.message.reply_markup
+    if callback.from_user.id != OWNER_ID or not markup or not any(
+        button.callback_data == callback.data for row in markup.inline_keyboard for button in row
+    ):
+        await callback.answer(_UNAVAILABLE, show_alert=True)
+        return
+    await _acknowledge_callback(callback)
+    try:
+        await callback.bot.delete_message(callback.message.chat.id, callback.message.message_id)
+    except TelegramAPIError:
+        try:
+            await callback.message.edit_text("Список откликов закрыт.", reply_markup=None)
         except TelegramAPIError:
             pass
